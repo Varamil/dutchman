@@ -126,7 +126,6 @@ fn inventor_damaged_compound_header_explains_how_to_save_again() {
 }
 
 #[test]
-#[ignore = "TODO(edrawings): enable after validation against the pinned eDrawings codec"]
 fn decodes_an_edrawings_cube() {
     let mut report = Report::default();
     let model = read(
@@ -144,10 +143,13 @@ fn decodes_an_edrawings_cube() {
         model.ir.model.features.is_empty(),
         "eDrawings files carry no history"
     );
+    assert!(
+        format!("{report:?}").contains("shapes without history"),
+        "{report:?}"
+    );
 }
 
 #[test]
-#[ignore = "TODO(edrawings): enable after validation against the pinned eDrawings codec"]
 fn decodes_an_edrawings_assembly_from_its_one_file() {
     // Both formats share one codec; the extension tells them apart.
     assert_eq!(Format::EdrawingsPart.codec_id(), Some("edrawings"));
@@ -168,10 +170,13 @@ fn decodes_an_edrawings_assembly_from_its_one_file() {
     let assembly = model.assembly.as_ref().unwrap();
     assert!(!assembly.placements.is_empty());
     assert!(assembly.left_out.is_empty(), "{:?}", assembly.left_out);
+    assert!(
+        format!("{report:?}").contains("shapes without history"),
+        "{report:?}"
+    );
 }
 
 #[test]
-#[ignore = "TODO(edrawings): enable after validation against the pinned eDrawings codec"]
 fn decodes_a_solidworks_written_edrawings_assembly() {
     let mut report = Report::default();
     let model = read(

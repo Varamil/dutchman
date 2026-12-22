@@ -54,7 +54,6 @@ fn solidworks_unit_cube_becomes_a_solidcraft_import() {
 }
 
 #[test]
-#[ignore = "TODO(edrawings): enable after validation against the pinned eDrawings codec"]
 fn edrawings_cube_becomes_a_solidcraft_import() {
     let _integration_test = crate::parallel_test();
     // The golden has its own name: `synthetic_cube.document.json` is the Inventor cube's.
@@ -64,7 +63,6 @@ fn edrawings_cube_becomes_a_solidcraft_import() {
 /// An eDrawings assembly carries every part in its one file, so it converts through the
 /// components Dutchman reads from a single file, not through part files beside it.
 #[test]
-#[ignore = "TODO(edrawings): enable after validation against the pinned eDrawings codec"]
 fn edrawings_assembly_becomes_solidcraft_components() {
     let _integration_test = crate::parallel_test();
     converts_an_edrawings_assembly("synthetic_assembly", 3);
@@ -73,7 +71,6 @@ fn edrawings_assembly_becomes_solidcraft_components() {
 /// The same for an assembly in the dialect SolidWorks writes directly: nested groups, a part
 /// of two bodies, a re-used body set and hidden parts.
 #[test]
-#[ignore = "TODO(edrawings): enable after validation against the pinned eDrawings codec"]
 fn solidworks_written_edrawings_assembly_becomes_solidcraft_components() {
     let _integration_test = crate::parallel_test();
     converts_an_edrawings_assembly("synthetic_sw_assembly", 3);
