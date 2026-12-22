@@ -1,8 +1,11 @@
-//! Body mirror, boolean and split operations.
+//! Body mirror, boolean, split and removal operations.
 //!
-//! Both act on whole bodies named by earlier mapped features, never on faces of the final
-//! body, which a later feature may already have removed or moved. Native and historical body
-//! selections remain unresolved; a single generated result can resolve through its producer.
+//! They act on whole bodies named by earlier mapped features, never on faces of the final
+//! body, which a later feature may already have removed or moved. A generated body selection
+//! names a body by the feature that made it; a selection in the feature's own input state
+//! names the one body that state holds. A generated result can also resolve through its
+//! producer's single named output, or captured result identities with unique earlier mapped
+//! names. Native selections and ambiguous or unproven identities are refused.
 
 use serde_json::{json, Value};
 
@@ -30,11 +33,27 @@ fn members(selection: &Value) -> Result<Vec<&Value>, String> {
     rows.ok_or_else(|| "its bodies are not resolved".to_owned())
 }
 
-pub(super) fn body_names(selection: &Value, ctx: &Context) -> Result<Vec<String>, String> {
-    if crate::VersionGate::ScopedBodies.supported(ctx.target_version)
-        && selection.get("kind").and_then(Value::as_str) == Some("generated")
-    {
-        return generated_names(selection, ctx);
+pub(super) fn body_names(
+    source: &Value,
+    selection: &Value,
+    ctx: &Context,
+) -> Result<Vec<String>, String> {
+    Ok(bodies(source, selection, ctx)?
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect())
+}
+
+/// The bodies a selection names, each as (CADIR body id when the final model keeps it, name).
+fn bodies(
+    source: &Value,
+    selection: &Value,
+    ctx: &Context,
+) -> Result<Vec<(Option<String>, String)>, String> {
+    match selection.get("kind").and_then(Value::as_str) {
+        Some("generated") => return generated_names(source, selection, ctx),
+        Some("historical") => return input_state_body(source, selection, ctx),
+        _ => {}
     }
     let mut names = Vec::new();
     for value in members(selection)? {
@@ -44,14 +63,10 @@ pub(super) fn body_names(selection: &Value, ctx: &Context) -> Result<Vec<String>
             .iter()
             .find(|(known, _)| known == id)
             .ok_or("it selects a body that an earlier feature has not named")?;
-        if ctx
-            .named_bodies
-            .iter()
-            .any(|(other, n)| other != id && n == name)
-        {
+        if ctx.body_name_shared(id, name) {
             return Err("its body name is not unique".to_owned());
         }
-        names.push(name.clone());
+        names.push((Some(id.to_owned()), name.clone()));
     }
     if names.is_empty() {
         return Err("it selects no bodies".to_owned());
@@ -59,16 +74,296 @@ pub(super) fn body_names(selection: &Value, ctx: &Context) -> Result<Vec<String>
     Ok(names)
 }
 
+/// Captured identities resolve only through a stored result and a unique earlier name.
+fn captured_names(
+    selection: &Value,
+    ctx: &Context,
+) -> Result<Vec<(Option<String>, String)>, String> {
+    let bodies = selection
+        .pointer("/value/bodies")
+        .and_then(Value::as_array)
+        .ok_or("its generated bodies are missing")?;
+    let mut names: Vec<(Option<String>, String)> = Vec::new();
+    for body in bodies {
+        let feature = body
+            .get("feature")
+            .and_then(Value::as_str)
+            .filter(|id| ctx.feature_names.contains_key(*id))
+            .ok_or("its body creator is missing")?;
+        let local = body
+            .get("local_id")
+            .and_then(Value::as_str)
+            .ok_or("its body result identity is missing")?;
+        let owner = ctx
+            .row("features", feature)
+            .ok_or("its body creator is missing")?;
+        let known = super::reference::body_bindings(owner)?
+            .is_some_and(|bindings| bindings.iter().any(|(id, _)| id == local));
+        let proven = ctx.source.is_some_and(|source| {
+            source
+                .ir
+                .model
+                .feature_result_topologies
+                .iter()
+                .any(|state| {
+                    state.output_of.as_str() == feature
+                        && state.bodies().iter().any(|body| body.as_str() == local)
+                })
+        });
+        if !known || !proven {
+            return Err("its generated body is not a captured earlier feature result".into());
+        }
+        let matches: Vec<_> = ctx
+            .named_bodies
+            .iter()
+            .filter(|(id, _)| id == local)
+            .collect();
+        let [(_, name)] = matches.as_slice() else {
+            return Err("its generated body has no unique earlier name".into());
+        };
+        if ctx.body_name_shared(local, name) || names.iter().any(|(_, known)| known == name) {
+            return Err("its generated body name is not unique".into());
+        }
+        names.push((Some(local.to_owned()), name.clone()));
+    }
+    if names.is_empty() {
+        return Err("it selects no generated bodies".into());
+    }
+    Ok(names)
+}
+
+/// Bodies named by their producer, its sole output, or proven captured result identities.
+/// Results absent from the final model can use producer names without a CADIR body id.
+fn generated_names(
+    source: &Value,
+    selection: &Value,
+    ctx: &Context,
+) -> Result<Vec<(Option<String>, String)>, String> {
+    let refs = selection
+        .pointer("/value/bodies")
+        .and_then(Value::as_array)
+        .filter(|refs| !refs.is_empty())
+        .ok_or("its generated body selection is malformed")?;
+    let mut names: Vec<(Option<String>, String)> = Vec::new();
+    for body in refs {
+        let (Some(feature), Some(local)) = (
+            body.get("feature").and_then(Value::as_str),
+            body.get("local_id").and_then(Value::as_str),
+        ) else {
+            return Err("its generated body reference is malformed".to_owned());
+        };
+        let resolved = if let Some((_, name)) = ctx
+            .generated_bodies
+            .iter()
+            .find(|((known, id), _)| known == feature && id == local)
+        {
+            (None, name.clone())
+        } else if ctx
+            .row("features", feature)
+            .map(super::reference::body_bindings)
+            .transpose()?
+            .flatten()
+            .is_some()
+        {
+            let selected = json!({"kind": "generated", "value": {"bodies": [body]}});
+            captured_names(&selected, ctx)?
+                .into_iter()
+                .next()
+                .ok_or("it selects no generated bodies")?
+        } else if crate::VersionGate::ScopedBodies.supported(ctx.target_version) {
+            let selected = json!({"kind": "generated", "value": {"bodies": [body]}});
+            generated_output_bodies(source, &selected, ctx)?
+                .into_iter()
+                .next()
+                .ok_or("its generated body has no single named output")?
+        } else {
+            return Err(
+                "it selects a body made by an earlier feature that did not name it".to_owned(),
+            );
+        };
+        if names.iter().any(|(_, known)| known == &resolved.1) {
+            return Err("it selects one body twice".to_owned());
+        }
+        names.push(resolved);
+    }
+    Ok(names)
+}
+
+/// The body of a selection in the feature's own input state, when that state holds exactly
+/// one body and the history so far has named exactly one: the two are then the same body.
+/// A captured import can register final and historical ids under the same body name;
+/// these aliases describe one live SolidCraft body, not two input candidates.
+/// A state with several bodies says nothing about which named body each one is.
+fn input_state_body(
+    source: &Value,
+    selection: &Value,
+    ctx: &Context,
+) -> Result<Vec<(Option<String>, String)>, String> {
+    const UNSUPPORTED: &str = "a body from an earlier history state is not supported yet \
+        when that state holds several bodies";
+    let state = selection
+        .pointer("/value/state")
+        .and_then(Value::as_str)
+        .and_then(|id| ctx.row("feature_input_topologies", id))
+        .ok_or("its input body state is missing")?;
+    let own = source.get("id").and_then(Value::as_str);
+    if own.is_none() || state.get("input_of").and_then(Value::as_str) != own {
+        return Err("its input body state belongs to another feature".to_owned());
+    }
+    let held_bodies = state
+        .get("bodies")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if held_bodies.len() > 1 {
+        return slot_bodies(source, held_bodies, selection, ctx)
+            .ok_or_else(|| UNSUPPORTED.to_owned());
+    }
+    let [held] = held_bodies else {
+        return Err(UNSUPPORTED.to_owned());
+    };
+    let [selected] = selection
+        .pointer("/value/bodies")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    else {
+        return Err(UNSUPPORTED.to_owned());
+    };
+    if selected != held {
+        return Err("it selects a body its input state does not hold".to_owned());
+    }
+    if ctx.unnamed_bodies {
+        return Err(
+            "its one input body cannot be matched to a named body: an earlier feature made a body the history could not name"
+                .to_owned(),
+        );
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut live = ctx
+        .named_bodies
+        .iter()
+        .map(|(id, name)| (Some(id.clone()), name.clone()))
+        .chain(
+            ctx.generated_bodies
+                .iter()
+                .map(|(_, name)| (None, name.clone())),
+        )
+        .filter(|(_, name)| seen.insert(name.clone()));
+    match (live.next(), live.next()) {
+        (Some(body), None) => Ok(vec![body]),
+        _ => Err("its one input body is not the one body an earlier feature named".to_owned()),
+    }
+}
+
+/// The earlier-named bodies that the selected bodies of a several-body input state are.
+/// A state body's id ends in its history slot, and the feature that first output a body
+/// stores the slots it affected: a slot names the one body whose creating feature affected
+/// exactly that slot. Any slot that is not held, repeated, or matched by other than one named
+/// body leaves the whole selection unresolved.
+pub(super) fn slot_bodies(
+    source: &Value,
+    held: &[Value],
+    selection: &Value,
+    ctx: &Context,
+) -> Option<Vec<(Option<String>, String)>> {
+    let own_ordinal = source.get("ordinal").and_then(Value::as_u64)?;
+    let slot_of = |id: &str| id.rsplit(':').next()?.parse::<u64>().ok();
+    let affected = |feature: &Value| -> Option<Vec<u64>> {
+        feature
+            .pointer("/source_properties/affected_bodies")?
+            .as_str()?
+            .split(',')
+            .map(|slot| slot.trim().parse().ok())
+            .collect()
+    };
+    let selected = selection.pointer("/value/bodies")?.as_array()?;
+    let mut found: Vec<(Option<String>, String)> = Vec::new();
+    for body in selected {
+        if !held.contains(body) {
+            return None;
+        }
+        let slot = slot_of(body.as_str()?)?;
+        let mut matches = Vec::new();
+        for (id, name) in &ctx.named_bodies {
+            let creator = ctx
+                .arena("features")
+                .iter()
+                .filter(|row| {
+                    row.get("ordinal")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|ordinal| ordinal < own_ordinal)
+                        && row
+                            .get("outputs")
+                            .and_then(Value::as_array)
+                            .is_some_and(|outputs| {
+                                outputs.iter().any(|out| out.as_str() == Some(id))
+                            })
+                })
+                .min_by_key(|row| row.get("ordinal").and_then(Value::as_u64));
+            if creator.and_then(affected) == Some(vec![slot]) {
+                matches.push((Some(id.clone()), name.clone()));
+            }
+        }
+        matches.dedup_by(|a, b| a.1 == b.1);
+        let [one] = matches.as_slice() else {
+            return None;
+        };
+        if found.iter().any(|(_, name)| name == &one.1) {
+            return None;
+        }
+        found.push(one.clone());
+    }
+    (!found.is_empty()).then_some(found)
+}
+
+/// A removal of selected bodies from the model.
+pub(super) fn remove(
+    source: &Value,
+    definition: &Value,
+    ctx: &mut Context,
+) -> Result<Value, String> {
+    match definition.get("mode").and_then(Value::as_str) {
+        Some("delete_selected") => {}
+        Some("keep_selected") => {
+            return Err(
+                "removing every body except the selected ones is not supported yet".to_owned(),
+            )
+        }
+        _ => return Err("its removal mode is not resolved".to_owned()),
+    }
+    if !crate::VersionGate::RemoveBody.supported(ctx.target_version) {
+        return Err(format!(
+            "removing a body is written for SolidCraft 0.40 or newer (target {})",
+            ctx.target_version.minor()
+        ));
+    }
+    let bodies = body_names(
+        source,
+        definition.get("bodies").unwrap_or(&Value::Null),
+        ctx,
+    )?;
+    let out = feature(source, ctx, "remove", json!({"bodies": bodies}));
+    ctx.named_bodies.retain(|(_, name)| !bodies.contains(name));
+    ctx.generated_bodies
+        .retain(|(_, name)| !bodies.contains(name));
+    Ok(out)
+}
+
 /// A single generated body can be identified with its producer's single named output.
 /// Multi-body result order alone cannot establish that correspondence. The declared result
 /// state must contain exactly that local body and belong to the mapped producer.
-fn generated_names(selection: &Value, ctx: &Context) -> Result<Vec<String>, String> {
-    let bodies = selection
+fn generated_output_bodies(
+    source: &Value,
+    selection: &Value,
+    ctx: &Context,
+) -> Result<Vec<(Option<String>, String)>, String> {
+    let refs = selection
         .pointer("/value/bodies")
         .and_then(Value::as_array)
         .ok_or("its generated bodies are not resolved")?;
     let mut names = Vec::new();
-    for body in bodies {
+    for body in refs {
         let producer = body
             .get("feature")
             .and_then(Value::as_str)
@@ -103,7 +398,7 @@ fn generated_names(selection: &Value, ctx: &Context) -> Result<Vec<String>, Stri
             .filter(|outputs| outputs.len() == 1)
             .ok_or("its generated body has no single named output")?;
         let selected = json!({"kind": "bodies", "value": outputs});
-        let resolved = body_names(&selected, ctx)?;
+        let resolved = bodies(source, &selected, ctx)?;
         names.extend(resolved);
     }
     if names.is_empty() {
@@ -166,12 +461,12 @@ pub(super) fn combine(
     let operands = definition
         .get("operands")
         .ok_or("its boolean operands are missing")?;
-    let target = body_names(operands.get("target").unwrap_or(&Value::Null), ctx)?;
+    let target = body_names(source, operands.get("target").unwrap_or(&Value::Null), ctx)?;
     let target = match target.as_slice() {
         [target] => target.clone(),
         _ => return Err("combining several target bodies is not supported yet".to_owned()),
     };
-    let tools = body_names(operands.get("tools").unwrap_or(&Value::Null), ctx)?;
+    let tools = body_names(source, operands.get("tools").unwrap_or(&Value::Null), ctx)?;
     if tools.contains(&target) {
         return Err("its target is also a tool body".to_owned());
     }
@@ -192,6 +487,8 @@ pub(super) fn combine(
     );
     if !keep_tools {
         ctx.named_bodies.retain(|(_, name)| !tools.contains(name));
+        ctx.generated_bodies
+            .retain(|(_, name)| !tools.contains(name));
     }
     Ok(out)
 }
@@ -206,12 +503,16 @@ pub(super) fn mirror(
         .get("seeds")
         .and_then(Value::as_array)
         .ok_or("its mirror seeds are missing")?;
-    let mut bodies = Vec::new();
+    let mut seeds_found = Vec::new();
     let mut features = Vec::new();
     for seed in seeds {
         match seed.get("kind").and_then(Value::as_str) {
             Some("bodies") => {
-                bodies.extend(body_names(seed.get("value").unwrap_or(&Value::Null), ctx)?);
+                seeds_found.extend(bodies(
+                    source,
+                    seed.get("value").unwrap_or(&Value::Null),
+                    ctx,
+                )?);
             }
             Some("feature") => {
                 let mapped = seed
@@ -226,7 +527,7 @@ pub(super) fn mirror(
             }
         }
     }
-    if bodies.is_empty() || !features.is_empty() {
+    if seeds_found.is_empty() || !features.is_empty() {
         return Err("mixing body and feature mirror seeds is not supported yet".to_owned());
     }
     let pattern = definition
@@ -237,10 +538,13 @@ pub(super) fn mirror(
     let normal =
         v3(pattern.get("plane_normal")).ok_or("its mirror plane normal is not resolved")?;
     let plane = plane(origin, normal)?;
+    let combine = joins_its_seeds(source, &seeds_found);
+    let bodies: Vec<String> = seeds_found.into_iter().map(|(_, name)| name).collect();
     // One copied body and one new output have an unambiguous correspondence. A result
     // already named before this mirror is not a new copy, and duplicate display names
     // cannot identify the copy in SolidCraft.
     let names = if crate::VersionGate::ScopedBodies.supported(ctx.target_version)
+        && !combine
         && bodies.len() == 1
         && source
             .get("outputs")
@@ -268,12 +572,39 @@ pub(super) fn mirror(
         source,
         ctx,
         "mirror",
-        json!({"features": [], "bodies": bodies, "plane": plane, "combine": false}),
+        json!({"features": [], "bodies": bodies, "plane": plane, "combine": combine}),
     );
-    if let (Some(names), Some(fields)) = (names, mapped.as_object_mut()) {
-        fields.insert("body_names".to_owned(), json!(names));
+    match (names, mapped.as_object_mut()) {
+        (Some(names), Some(fields)) => {
+            fields.insert("body_names".to_owned(), json!(names));
+        }
+        // A copy kept beside its seed is a body the history did not name.
+        (None, _) if !combine => ctx.unnamed_bodies = true,
+        _ => {}
     }
     Ok(mapped)
+}
+
+/// Whether a body mirror joins its copies to the bodies it mirrors: the bodies it outputs
+/// are exactly its seed bodies, so it changed them instead of making new ones.
+fn joins_its_seeds(source: &Value, seeds: &[(Option<String>, String)]) -> bool {
+    let outputs: Vec<&str> = source
+        .get("outputs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let Some(seeds) = seeds
+        .iter()
+        .map(|(id, _)| id.as_deref())
+        .collect::<Option<Vec<&str>>>()
+    else {
+        return false;
+    };
+    !outputs.is_empty()
+        && outputs.len() == seeds.len()
+        && seeds.iter().all(|id| outputs.contains(id))
 }
 
 /// The topology arenas a body's vertices are reached through.
@@ -284,19 +615,27 @@ const TOPOLOGY: [&str; 8] = [
 /// Most vertices looked at to place a body on one side of a plane.
 const VERTEX_LIMIT: usize = 100_000;
 
-/// The positions of a body's vertices, in its own frame; `None` when the body is moved by a
-/// transform of its own, or its topology does not reach its vertices.
+/// The positions of a body's vertices, placed by the body's own transform when it has one;
+/// `None` when that transform is not a 3x4 matrix, or the body's topology does not reach its
+/// vertices.
 fn vertices(ctx: &Context, body: &str) -> Option<Vec<[f64; 3]>> {
-    let row = ctx.row("bodies", body)?;
-    if row.get("transform").is_some_and(|t| !t.is_null()) {
-        return None;
+    let body_row = ctx.row("bodies", body)?;
+    if let Some(transform) = body_row.get("transform").filter(|t| !t.is_null()) {
+        let rows = transform.as_array()?;
+        if rows.len() != 3
+            || rows
+                .iter()
+                .any(|r| r.as_array().is_none_or(|r| r.len() != 4))
+        {
+            return None;
+        }
     }
     let mut seen = std::collections::BTreeSet::new();
-    let mut queue = vec![row];
+    let mut queue = vec![body_row];
     let mut points = Vec::new();
     while let Some(row) = queue.pop() {
         if let Some(position) = super::sketch::v3(row.get("position")) {
-            points.push(position);
+            points.push(super::faces::placed(body_row, position)?);
         }
         let mut refs = Vec::new();
         strings(row, &mut refs);
@@ -387,6 +726,334 @@ fn consumed_target(
     super::base::import_consumed(source, target, ctx)
 }
 
+/// Partition historical input faces by an earlier datum plane, by the plane of flat input
+/// faces, or by the curves of an earlier sketch swept along its normal, with the tool surface
+/// extended, without removing material.
+/// A single named body scopes the picks; final-body selections cannot stand in for input faces.
+pub(super) fn split_face(
+    source: &Value,
+    definition: &Value,
+    ctx: &mut Context,
+    preceding: &[Value],
+) -> Result<Value, String> {
+    if !crate::VersionGate::SplitFaceHistory.supported(ctx.target_version) {
+        return Err("splitting input faces needs SolidCraft 0.52 or newer; not supported yet on this target".to_owned());
+    }
+    const METHOD: &str = "splitting input faces requires a resolved surface intersection with an extended tool; other projection methods are not supported yet";
+    if definition.pointer("/method/kind").and_then(Value::as_str) != Some("surface_intersection") {
+        return Err(METHOD.to_owned());
+    }
+    let extend = definition
+        .pointer("/method/extend")
+        .and_then(Value::as_bool)
+        .ok_or(METHOD)?;
+    let tool = definition.get("tool").unwrap_or(&Value::Null);
+    // An unextended tool cuts only where it is; that is the extended cut only for a tool of
+    // closed sketch loops, which has no ends to extend.
+    if !extend && tool.get("kind").and_then(Value::as_str) != Some("path") {
+        return Err(METHOD.to_owned());
+    }
+    let selection = definition.get("targets").unwrap_or(&Value::Null);
+    let points = match selection.get("kind").and_then(Value::as_str) {
+        Some("historical") => super::face_profile::interior_points(
+            source,
+            selection.get("value").unwrap_or(&Value::Null),
+            ctx,
+        )?,
+        Some("historical_partial") => {
+            return Err("some split input faces are not resolved yet".to_owned())
+        }
+        found => return Err(super::unsupported_selection("split input face", found)),
+    };
+    let names: std::collections::BTreeSet<_> =
+        ctx.named_bodies.iter().map(|(_, name)| name).collect();
+    let body = match names.into_iter().collect::<Vec<_>>().as_slice() {
+        [name] if !ctx.unnamed_bodies => (*name).clone(),
+        _ => return Err("its split faces are not on a unique earlier named body".to_owned()),
+    };
+    let mut by_sketch = None;
+    let (origin, normal) = match tool.get("kind").and_then(Value::as_str) {
+        Some("plane") => {
+            let datum = tool
+                .pointer("/value/plane")
+                .and_then(Value::as_str)
+                .and_then(|id| ctx.planes.get(id))
+                .ok_or("its face splitting plane is not an earlier resolved datum plane")?;
+            let frame = super::datum::value(datum);
+            let origin =
+                v3(frame.get("origin")).ok_or("its face splitting plane is not placed")?;
+            let normal =
+                v3(frame.get("normal")).ok_or("its face splitting plane is not placed")?;
+            (origin, normal)
+        }
+        // The tool surface, extended, is the plane its flat faces lie on.
+        Some("faces") => face_tool(
+            source,
+            tool.get("value").unwrap_or(&Value::Null),
+            ctx,
+            "input faces",
+        )?,
+        // SolidCraft sweeps the sketch's curves along its normal; its plane is written too.
+        Some("path") => {
+            let found = sketch_tool(tool.get("value"), extend, ctx, preceding)?;
+            let at = (found.origin, found.normal);
+            by_sketch = Some(found);
+            at
+        }
+        _ => return Err("splitting input faces by tools other than one datum plane, flat faces, or sketch curves is not supported yet".to_owned()),
+    };
+    let plane = plane(origin, normal)?;
+    let sketch = by_sketch.map(|found| match found.copy {
+        Some(mut copy) => {
+            let id = ctx.id();
+            if let Some(fields) = copy.as_object_mut() {
+                fields.insert("id".to_owned(), json!(id));
+                fields.insert(
+                    "name".to_owned(),
+                    json!(format!("{} tool", name(source).unwrap_or("Split Face"))),
+                );
+            }
+            ctx.extra.push(copy);
+            id
+        }
+        None => found.feature,
+    });
+    let id = ctx.id();
+    let mut out = json!({"id": id, "name": name(source).map(str::to_owned).unwrap_or_else(|| format!("SplitFace{id}")),
+        "type": "split_face", "suppressed": false, "body": body, "faces": points, "plane": plane});
+    if let (Some(sketch), Some(fields)) = (sketch, out.as_object_mut()) {
+        fields.insert("sketch".to_owned(), json!(sketch));
+        // Joined end to end, a closed loop cuts along itself only and an open chain is
+        // extended past its ends only, as the source's extended tool surface is.
+        fields.insert("loops".to_owned(), json!(true));
+    }
+    Ok(out)
+}
+
+/// A Split Face tool of sketch curves, as SolidCraft writes it: the sketch whose solid curves
+/// are exactly the tool's, the mapped sketch itself or a copy (`copy`, without its id) with
+/// every other curve construction, and the sketch plane.
+struct SketchTool {
+    feature: u64,
+    copy: Option<Value>,
+    origin: [f64; 3],
+    normal: [f64; 3],
+}
+
+/// The most curves a sketch tool may have; SolidCraft joins at most as many.
+const MAX_TOOL_CURVES: usize = 1000;
+
+/// Distance (mm) within which two curve ends of a sketch tool meet.
+const TOOL_ENDS_MEET: f64 = 1e-6;
+
+/// The sketch tool a Split Face path names. SolidCraft sweeps every solid curve of the sketch
+/// along its normal, joined end to end: a closed chain cuts along itself, and an open chain
+/// continues straight past its ends along their tangents. So the tool is mapped when its
+/// curves are lines, arcs and circles of one earlier planar sketch, no three of them meet at
+/// a point, and every open end is on a line, whose extension is the source's extended tool.
+/// A tool the source does not extend (`extend` false) is mapped only when it has no open end.
+fn sketch_tool(
+    path: Option<&Value>,
+    extend: bool,
+    ctx: &Context,
+    preceding: &[Value],
+) -> Result<SketchTool, String> {
+    let path = path.unwrap_or(&Value::Null);
+    let what = "split face tool";
+    let (sketch, picked) = match path.get("kind").and_then(Value::as_str) {
+        Some("sketch") => (
+            path.get("value")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("its {what} sketch is not resolved"))?,
+            None,
+        ),
+        Some("sketch_curves") => {
+            let value = path.get("value").unwrap_or(&Value::Null);
+            let sketch = value
+                .get("sketch")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("its {what} is malformed"))?;
+            let curves = value
+                .get("curves")
+                .and_then(Value::as_array)
+                .filter(|curves| !curves.is_empty())
+                .ok_or_else(|| format!("its {what} is malformed"))?
+                .iter()
+                .map(|curve| curve.as_str().map(str::to_owned))
+                .collect::<Option<std::collections::BTreeSet<String>>>()
+                .ok_or_else(|| format!("its {what} is malformed"))?;
+            (sketch, Some(curves))
+        }
+        Some("spatial_sketch_curves" | "spatial_sketch_selection") => {
+            return Err(format!("a {what} in a 3D sketch is not mapped yet"))
+        }
+        Some("unresolved") => return Err(format!("its {what} is not resolved")),
+        Some("native") => {
+            return Err(format!(
+                "a {what} given by a native reference is not mapped yet"
+            ))
+        }
+        Some("edges" | "historical_edges") => {
+            return Err(format!("a {what} of topological edges is not mapped yet"))
+        }
+        _ => {
+            return Err(format!(
+                "a {what} that is not a set of sketch curves is not mapped yet"
+            ))
+        }
+    };
+    let mapped = ctx
+        .sketches
+        .get(sketch)
+        .ok_or_else(|| format!("its {what} sketch is not an earlier mapped sketch"))?;
+    let entities: Vec<&Value> = ctx
+        .arena("sketch_entities")
+        .iter()
+        .filter(|entity| entity.get("sketch").and_then(Value::as_str) == Some(sketch))
+        .filter(|entity| {
+            !matches!(
+                entity.pointer("/geometry/kind").and_then(Value::as_str),
+                None | Some("point")
+            )
+        })
+        .collect();
+    let picked: Vec<&str> = match &picked {
+        // The whole sketch: its solid curves, as SolidCraft takes a sketch.
+        None => entities
+            .iter()
+            .filter(|entity| entity.get("construction").and_then(Value::as_bool) != Some(true))
+            .filter_map(|entity| entity.get("id").and_then(Value::as_str))
+            .collect(),
+        Some(curves) => {
+            let known = |id: &str| {
+                entities
+                    .iter()
+                    .any(|entity| entity.get("id").and_then(Value::as_str) == Some(id))
+            };
+            if let Some(stray) = curves.iter().find(|id| !known(id)) {
+                return Err(format!(
+                    "its {what} names \"{stray}\", which is not a curve of its sketch"
+                ));
+            }
+            curves.iter().map(String::as_str).collect()
+        }
+    };
+    if picked.is_empty() {
+        return Err(format!("its {what} sketch has no curves"));
+    }
+    if picked.len() > MAX_TOOL_CURVES {
+        return Err(format!(
+            "a {what} of more than {MAX_TOOL_CURVES} curves is not supported yet"
+        ));
+    }
+    let at = |index: Option<usize>| {
+        index
+            .and_then(|index| mapped.points.get(index))
+            .map(|(_, at)| *at)
+    };
+    // Each open curve's two ends, and whether the curve there is a line.
+    let mut ends: Vec<([f64; 2], bool)> = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for entity in &picked {
+        let curve = mapped
+            .curve(entity)
+            .ok_or_else(|| format!("its {what} uses a curve the sketch does not carry"))?;
+        if !curve.pieces.is_empty() {
+            return Err(format!(
+                "a {what} of a curve written in pieces is not supported yet"
+            ));
+        }
+        match curve.kind {
+            "circle" | "ellipse" => {}
+            "line" | "arc" => {
+                let (Some(start), Some(end)) = (at(curve.start), at(curve.end)) else {
+                    return Err(format!("its {what} has a curve whose ends are not placed"));
+                };
+                ends.push((start, curve.kind == "line"));
+                ends.push((end, curve.kind == "line"));
+            }
+            other => {
+                return Err(format!(
+                    "a {what} of {} curves is not supported yet",
+                    if other.is_empty() { "these" } else { other }
+                ))
+            }
+        }
+        ids.insert(curve.id.clone());
+    }
+    for (point, line) in &ends {
+        let meeting = ends
+            .iter()
+            .filter(|(other, _)| (other[0] - point[0]).hypot(other[1] - point[1]) <= TOOL_ENDS_MEET)
+            .count();
+        if meeting > 2 {
+            return Err(format!(
+                "a {what} whose curves branch, three or more meeting at a point, is not supported yet"
+            ));
+        }
+        if meeting == 1 && !extend {
+            return Err(format!(
+                "a {what} that is not extended and has an open end is not supported yet: SolidCraft extends open ends"
+            ));
+        }
+        if meeting == 1 && !*line {
+            return Err(format!(
+                "a {what} whose open end is on an arc is not supported yet: SolidCraft extends it along its tangent"
+            ));
+        }
+    }
+    let original = preceding
+        .iter()
+        .find(|row| row.get("id").and_then(Value::as_u64) == Some(mapped.feature))
+        .filter(|row| row.get("type").and_then(Value::as_str) == Some("sketch"))
+        .ok_or_else(|| format!("its {what} sketch is not an earlier mapped sketch"))?;
+    if original
+        .pointer("/sketch/wires")
+        .and_then(Value::as_array)
+        .is_some_and(|wires| !wires.is_empty())
+    {
+        return Err(format!(
+            "a {what} sketch with 3D curves is not supported yet"
+        ));
+    }
+    let curves = original
+        .pointer("/sketch/curves")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("its {what} sketch has no curves"))?;
+    let solid: std::collections::BTreeSet<String> = curves
+        .iter()
+        .filter(|curve| curve.get("construction").and_then(Value::as_bool) != Some(true))
+        .filter_map(|curve| curve.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    // The sketch splits with all its solid curves: when they are not the tool's, a copy
+    // keeps only the tool's solid.
+    let copy = if solid == ids {
+        None
+    } else {
+        let mut copy = original.clone();
+        let rows = copy
+            .pointer_mut("/sketch/curves")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| format!("its {what} sketch has no curves"))?;
+        for row in rows {
+            let tool = row
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| ids.contains(id));
+            if let Some(fields) = row.as_object_mut() {
+                fields.insert("construction".to_owned(), json!(!tool));
+            }
+        }
+        Some(copy)
+    };
+    Ok(SketchTool {
+        feature: mapped.feature,
+        copy,
+        origin: mapped.origin,
+        normal: mapped.normal,
+    })
+}
+
 /// Splits one body by a plane or coplanar input faces. SolidCraft keeps the body's name for the piece
 /// on the side the plane's normal points to and names the piece on the other side; the
 /// source's two result bodies are matched to them by the side their vertices lie on. When they
@@ -398,9 +1065,11 @@ pub(super) fn split(
     ctx: &mut Context,
 ) -> Result<Value, String> {
     let names = ctx.named_bodies.clone();
+    let generated = ctx.generated_bodies.clone();
     let mapped = split_bodies(source, definition, ctx);
     if mapped.is_err() {
         ctx.named_bodies = names;
+        ctx.generated_bodies = generated;
     }
     mapped
 }
@@ -410,7 +1079,13 @@ pub(super) fn split(
 /// body but not which body holds them, so only a planar face, whose surface extended is the
 /// plane, is mapped. Faces that are not coplanar and selections the source does not resolve
 /// to input faces are refused.
-fn face_tool(source: &Value, value: &Value, ctx: &Context) -> Result<([f64; 3], [f64; 3]), String> {
+/// `split` names what the tool splits, for the messages.
+fn face_tool(
+    source: &Value,
+    value: &Value,
+    ctx: &Context,
+    split: &str,
+) -> Result<([f64; 3], [f64; 3]), String> {
     let found = value.get("kind").and_then(Value::as_str);
     let selection = match found {
         Some("historical") => value.get("value").unwrap_or(&Value::Null),
@@ -437,8 +1112,7 @@ fn face_tool(source: &Value, value: &Value, ctx: &Context) -> Result<([f64; 3], 
         let (origin, normal) = super::face_profile::coplanar_faces(source, selection, ctx)
             .map_err(|why| {
                 if why.contains("not planar") {
-                    "splitting a body by faces that do not lie on one plane is not supported yet"
-                        .to_owned()
+                    format!("splitting {split} by faces that do not lie on one plane is not supported yet")
                 } else {
                     why
                 }
@@ -448,7 +1122,7 @@ fn face_tool(source: &Value, value: &Value, ctx: &Context) -> Result<([f64; 3], 
     }
     let (origin, normal) = super::face_profile::planar_face(source, selection, ctx).map_err(|why| {
         if why.contains("not planar") {
-            "splitting a body by a face that is not flat is not supported yet: the source does not say which body holds the face".to_owned()
+            format!("splitting {split} by a face that is not flat is not supported yet: the source does not say which body holds the face")
         } else {
             why
         }
@@ -461,7 +1135,7 @@ fn split_bodies(source: &Value, definition: &Value, ctx: &mut Context) -> Result
     let selection = definition.get("targets").unwrap_or(&Value::Null);
     let targets = match consumed_target(source, selection, ctx)? {
         Some(name) => vec![name],
-        None => body_names(selection, ctx)?,
+        None => body_names(source, selection, ctx)?,
     };
     let target = match targets.as_slice() {
         [target] => target.clone(),
@@ -482,7 +1156,12 @@ fn split_bodies(source: &Value, definition: &Value, ctx: &mut Context) -> Result
                 .ok_or("its splitting plane is not placed")?;
             (origin, normal)
         }
-        Some("faces") => face_tool(source, tool.get("value").unwrap_or(&Value::Null), ctx)?,
+        Some("faces") => face_tool(
+            source,
+            tool.get("value").unwrap_or(&Value::Null),
+            ctx,
+            "a body",
+        )?,
         _ => return Err("its splitting tool is not resolved".to_owned()),
     };
     let plane = plane(origin, normal)?;
@@ -514,11 +1193,12 @@ fn split_bodies(source: &Value, definition: &Value, ctx: &mut Context) -> Result
         .map_or_else(|| format!("{target} (split)"), str::to_owned);
     let mut piece = base.clone();
     let mut n = 2;
-    while ctx.named_bodies.iter().any(|(_, known)| *known == piece) {
+    while ctx.body_name_taken(&piece) {
         piece = format!("{base} ({n})");
         n += 1;
     }
     ctx.named_bodies.retain(|(_, name)| *name != target);
+    ctx.generated_bodies.retain(|(_, name)| *name != target);
     if let (2, Some((kept, _)), Some((cut, _))) = (outputs.len(), kept, cut) {
         ctx.named_bodies.push((kept.clone(), target.clone()));
         ctx.named_bodies.push((cut.clone(), piece.clone()));
@@ -529,4 +1209,121 @@ fn split_bodies(source: &Value, definition: &Value, ctx: &mut Context) -> Result
         "split",
         json!({"body": target, "plane": plane, "body_names": [piece]}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_several_body_state_resolves_a_body_by_its_history_slot() {
+        let feature = |id: &str, ordinal: u64, out: &str, affected: &str| json!({"id": id, "ordinal": ordinal, "outputs": [out], "source_properties": {"affected_bodies": affected}});
+        let state = json!({"id": "s", "input_of": "f:move",
+            "bodies": ["s:1", "s:2"], "faces": [], "edges": [], "vertices": [], "edge_geometry": []});
+        let model = json!({"features": [
+            feature("f:a", 2, "a", "2"), feature("f:b", 1, "b", "1"),
+            json!({"id": "f:move", "ordinal": 3, "outputs": ["a"], "source_properties": {"affected_bodies": "2"}})],
+            "feature_input_topologies": [state]});
+        let mut ctx = Context::testing(&model);
+        ctx.named_bodies
+            .extend([("a".into(), "Body A".into()), ("b".into(), "Body B".into())]);
+        let pick = |slot: &str| {
+            json!({"kind": "historical",
+            "value": {"state": "s", "bodies": [slot], "native": "n"}})
+        };
+        let source = json!({"id": "f:move", "ordinal": 3});
+        let got = input_state_body(&source, &pick("s:2"), &ctx).unwrap();
+        assert_eq!(got, vec![(Some("a".to_owned()), "Body A".to_owned())]);
+        let got = input_state_body(&source, &pick("s:1"), &ctx).unwrap();
+        assert_eq!(got[0].1, "Body B");
+        // A slot no earlier feature affected alone stays refused.
+        let mut other = ctx.named_bodies.clone();
+        other.push(("c".into(), "Body C".into()));
+        ctx.named_bodies = other;
+        assert!(input_state_body(&source, &pick("s:3"), &ctx).is_err());
+        assert!(input_state_body(&source, &pick("s:1"), &ctx).is_ok());
+    }
+
+    #[test]
+    fn a_single_historical_input_accepts_aliases_of_one_imported_body() {
+        let model = json!({"feature_input_topologies": [{
+            "id": "input", "input_of": "move", "bodies": ["input-body"]
+        }]});
+        let mut ctx = Context::testing(&model);
+        // A captured base import names its final output and its historical topology
+        // with the same SolidCraft body name, as import_history_body does.
+        ctx.named_bodies.extend([
+            ("final-body".into(), "Imported body".into()),
+            ("captured-body".into(), "Imported body".into()),
+        ]);
+        let source = json!({"id": "move"});
+        let selection = json!({"kind": "historical", "value": {
+            "state": "input", "bodies": ["input-body"], "native": "retained"
+        }});
+        assert_eq!(
+            body_names(&source, &selection, &ctx).unwrap(),
+            ["Imported body"]
+        );
+        ctx.named_bodies
+            .push(("other-body".into(), "Other body".into()));
+        assert!(body_names(&source, &selection, &ctx)
+            .unwrap_err()
+            .contains("one body an earlier feature named"));
+    }
+
+    #[test]
+    fn a_single_historical_input_is_not_the_named_body_beside_an_unnamed_one() {
+        let model = json!({"feature_input_topologies": [{
+            "id": "input", "input_of": "mirror", "bodies": ["input-body"]
+        }]});
+        let mut ctx = Context::testing(&model);
+        ctx.named_bodies
+            .push(("imported".into(), "Imported body".into()));
+        let source = json!({"id": "mirror"});
+        let selection = json!({"kind": "historical", "value": {
+            "state": "input", "bodies": ["input-body"], "native": "seed"
+        }});
+        assert!(body_names(&source, &selection, &ctx).is_ok());
+        // An earlier new body the history could not name may be the one the state holds.
+        ctx.unnamed_bodies = true;
+        assert!(body_names(&source, &selection, &ctx)
+            .unwrap_err()
+            .contains("could not name"));
+        // A new body with no outputs and no stated result is such a body.
+        let mut ctx = Context::testing(&model);
+        let unnamed = json!({"id": "extrude", "outputs": []});
+        assert!(super::super::extrude::body_names(&unnamed, &mut ctx, "new_body").is_none());
+        assert!(ctx.unnamed_bodies);
+        let mut ctx = Context::testing(&model);
+        assert!(super::super::extrude::body_names(&unnamed, &mut ctx, "join").is_none());
+        assert!(!ctx.unnamed_bodies);
+    }
+
+    #[test]
+    fn removal_resolves_generated_bodies_from_both_identity_sources() {
+        let model = json!({
+            "features": [{"id": "producer", "outputs": ["body"]}],
+            "feature_result_topologies": [{"id": "result", "output_of": "producer",
+                "members": [{"kind": "body", "id": "local"}]}]
+        });
+        let mut ctx = Context::testing(&model);
+        ctx.feature_names
+            .insert("producer".into(), "Extrude".into());
+        ctx.named_bodies.push(("body".into(), "Kept".into()));
+        ctx.generated_bodies
+            .push((("omitted".into(), "local".into()), "Omitted".into()));
+        let selected = json!({"kind": "generated", "value": {"bodies": [
+            {"feature": "producer", "local_id": "local"},
+            {"feature": "omitted", "local_id": "local"}
+        ]}});
+        let removed = remove(
+            &json!({"id": "remove"}),
+            &json!({"mode": "delete_selected", "bodies": selected}),
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(removed["bodies"], json!(["Kept", "Omitted"]));
+        assert!(ctx.named_bodies.is_empty());
+        assert!(ctx.generated_bodies.is_empty());
+    }
 }

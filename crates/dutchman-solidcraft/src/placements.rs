@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cadmpeg_ir::features::FinitePoint3;
+use cadmpeg_ir::features::geometry::FinitePoint3;
 use cadmpeg_ir::geometry::analytic::{
     CircleCurve, ConeSurface, CylinderSurface, DegenerateCurve, EllipseCurve, HyperbolaCurve,
     LineCurve, ParabolaCurve, PlaneSurface, SphereSurface, TorusSurface,
@@ -42,9 +42,10 @@ pub(crate) fn prepare(
     let assembly = copies.assembly(assembly, false, 0)?;
     if copies.reflected != 0 {
         copies.report.push(Severity::Info, "placements", format!(
-            "{} occurrence(s) placed by a reflection were written with a mirrored copy of their component",
-            copies.reflected
-        ));
+            "{} {word_occurrence} placed by a reflection {verb_occurrence} written with a mirrored copy of their component",
+            copies.reflected,
+                word_occurrence = if copies.reflected == 1 { "occurrence" } else { "occurrences" },
+                verb_occurrence = if copies.reflected == 1 { "was" } else { "were" }));
     }
     Ok(assembly)
 }
@@ -114,6 +115,9 @@ impl Copies<'_> {
                     source_file: part.source_file.clone(),
                     assembly: None,
                     source_step: part.source_step.clone(),
+                    configuration_geometry: Default::default(),
+                    merge_bodies: part.merge_bodies,
+                    openscad: part.openscad.clone(),
                 };
                 if mirrored {
                     copy.name = format!("{} (mirrored)", part.name);

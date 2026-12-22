@@ -17,8 +17,26 @@ pub struct ProgressEvent {
     pub designs_read: u64,
     /// Unknown when the decoder owns the document loop or discovery is still running.
     pub designs_total: Option<u64>,
+    pub job: Option<Box<WorkProgress>>,
+    pub assembly: Option<AssemblyProgress>,
     pub heartbeat: bool,
     pub running: Option<RunningStep>,
+}
+
+/// Completed designs and their planned work; local progress only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkProgress {
+    pub done: u64,
+    pub total: u64,
+    pub work_done: u64,
+    pub work_total: u64,
+}
+/// Parts completed inside the current assembly (definitions, not placements).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssemblyProgress {
+    pub name: String,
+    pub done: u64,
+    pub total: u64,
 }
 
 impl std::fmt::Display for ProgressEvent {
@@ -241,8 +259,11 @@ impl Drop for MeasureGuard<'_, '_> {
         }
     }
 }
+type SharedAssembly = Arc<Mutex<AssemblyProgress>>;
+
 struct ActiveStep {
     id: u64,
+    assembly: Option<SharedAssembly>,
     #[cfg(not(target_family = "wasm"))]
     thread: std::thread::ThreadId,
     started: Instant,
@@ -340,6 +361,12 @@ pub trait MemberObserver: Send + Sync {
 pub struct Progress<'a> {
     pub(crate) members: Option<Arc<dyn MemberObserver>>,
     started: Instant,
+    job: Mutex<Option<WorkProgress>>,
+    assemblies: Mutex<Vec<SharedAssembly>>,
+    part_assemblies: Mutex<std::collections::BTreeMap<usize, SharedAssembly>>,
+    assembly_scopes: Mutex<std::collections::BTreeMap<usize, SharedAssembly>>,
+    finished_work: Mutex<std::collections::BTreeSet<usize>>,
+    finished_parts: Mutex<std::collections::BTreeSet<usize>>,
     stage: Mutex<Stage>,
     stage_started: Mutex<Instant>,
     steps: Mutex<Vec<ActiveStep>>,
@@ -349,6 +376,8 @@ pub struct Progress<'a> {
     total: AtomicU64,
     features: Mutex<Vec<ActiveFeature>>,
     feature_emitted: Mutex<Option<Instant>>,
+    #[cfg(test)]
+    feature_now: Mutex<Option<Instant>>,
     /// A feature change not yet emitted, flushed by the heartbeat thread.
     pending: AtomicBool,
     callback: &'a (dyn Fn(ProgressEvent) + Send + Sync),
@@ -358,7 +387,13 @@ impl<'a> Progress<'a> {
     pub fn new(callback: &'a (dyn Fn(ProgressEvent) + Send + Sync)) -> Self {
         Self {
             members: None,
+            job: Mutex::new(None),
+            assemblies: Mutex::new(Vec::new()),
+            part_assemblies: Mutex::new(std::collections::BTreeMap::new()),
             started: Instant::now(),
+            assembly_scopes: Mutex::new(std::collections::BTreeMap::new()),
+            finished_work: Mutex::new(std::collections::BTreeSet::new()),
+            finished_parts: Mutex::new(std::collections::BTreeSet::new()),
             stage: Mutex::new(Stage::Input),
             stage_started: Mutex::new(Instant::now()),
             steps: Mutex::new(Vec::new()),
@@ -368,6 +403,8 @@ impl<'a> Progress<'a> {
             total: AtomicU64::new(u64::MAX),
             features: Mutex::new(Vec::new()),
             feature_emitted: Mutex::new(None),
+            #[cfg(test)]
+            feature_now: Mutex::new(None),
             pending: AtomicBool::new(false),
             callback,
         }
@@ -423,6 +460,7 @@ impl<'a> Progress<'a> {
         let id = self.next_step.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut steps) = self.steps.lock() {
             steps.push(ActiveStep {
+                assembly: None,
                 id,
                 #[cfg(not(target_family = "wasm"))]
                 thread: std::thread::current().id(),
@@ -482,6 +520,17 @@ impl<'a> Progress<'a> {
         MeasureGuard { progress: self, id }
     }
 
+    /// Tests may freeze the scheduling clock without changing elapsed-time reporting.
+    fn feature_time(&self) -> Instant {
+        #[cfg(test)]
+        if let Ok(now) = self.feature_now.lock() {
+            if let Some(now) = *now {
+                return now;
+            }
+        }
+        Instant::now()
+    }
+
     /// Use one clock for immediate updates and timer flushes, so a flushed update cannot
     /// be followed immediately by another feature-only event.
     fn flush_feature(&self) {
@@ -489,7 +538,7 @@ impl<'a> Progress<'a> {
             .feature_emitted
             .lock()
             .map(|mut last| {
-                let now = Instant::now();
+                let now = self.feature_time();
                 if last.is_none_or(|at| now.duration_since(at) >= FEATURE_INTERVAL)
                     && self.pending.swap(false, Ordering::Relaxed)
                 {
@@ -525,6 +574,163 @@ impl<'a> Progress<'a> {
             .map(|f| f.feature.clone())
     }
 
+    /// Associate a resolved model with its containing assembly for parallel preparation.
+    /// The address is an in-memory identity only; it is never dereferenced or serialized.
+    pub fn plan_part_assembly(&self, part: &crate::Model, parent: usize, name: &str, total: u64) {
+        let scope = self.assembly_scope(parent, name, total);
+        if let (Ok(mut contexts), Some(scope)) = (self.part_assemblies.lock(), scope) {
+            contexts.insert(std::ptr::from_ref(part) as usize, scope);
+        }
+    }
+
+    fn assembly_scope(&self, key: usize, name: &str, total: u64) -> Option<SharedAssembly> {
+        let mut scopes = self.assembly_scopes.lock().ok()?;
+        Some(
+            scopes
+                .entry(key)
+                .or_insert_with(|| {
+                    Arc::new(Mutex::new(AssemblyProgress {
+                        name: display_name(name),
+                        done: 0,
+                        total,
+                    }))
+                })
+                .clone(),
+        )
+    }
+
+    /// Complete a resolved design once, whether prepared by a worker or retried serially.
+    pub fn finish_work_for(&self, part: &crate::Model, weight: u64) {
+        let fresh = self
+            .finished_work
+            .lock()
+            .is_ok_and(|mut done| done.insert(std::ptr::from_ref(part) as usize));
+        self.finish_assembly_part(part);
+        if fresh {
+            self.finish_work(weight);
+        }
+    }
+
+    /// A repeated definition contributes to its containing assembly, but adds no job work.
+    pub fn finish_assembly_part(&self, part: &crate::Model) {
+        let fresh = self
+            .finished_parts
+            .lock()
+            .is_ok_and(|mut done| done.insert(std::ptr::from_ref(part) as usize));
+        if !fresh {
+            return;
+        }
+        let scope = self
+            .part_assemblies
+            .lock()
+            .ok()
+            .and_then(|parts| parts.get(&(std::ptr::from_ref(part) as usize)).cloned());
+        if let Some(scope) = scope {
+            if let Ok(mut assembly) = scope.lock() {
+                assembly.done = assembly.done.saturating_add(1).min(assembly.total);
+            }
+        }
+        self.emit(None, false, false);
+    }
+
+    pub fn preparing_part(&self, part: &crate::Model) -> StepGuard<'_, 'a> {
+        let guard = self.step(StepKind::Preparing, Some(&part.name), None, None);
+        let assembly = self
+            .part_assemblies
+            .lock()
+            .ok()
+            .and_then(|contexts| contexts.get(&(std::ptr::from_ref(part) as usize)).cloned());
+        if let Ok(mut steps) = self.steps.lock() {
+            if let Some(step) = steps.iter_mut().find(|step| step.id == guard.id) {
+                step.assembly = assembly;
+            }
+        }
+        self.emit(None, false, false);
+        guard
+    }
+
+    fn current_step(&self) -> Option<(RunningStep, Option<AssemblyProgress>)> {
+        let steps = self.steps.lock().ok()?;
+        let current = steps
+            .iter()
+            .filter(|s| {
+                !steps
+                    .iter()
+                    .any(|other| same_worker(other, s) && other.id > s.id)
+            })
+            .min_by_key(|s| s.started)?;
+        let mut step = current.step.clone();
+        step.elapsed_ms = u64::try_from(current.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        step.feature = self.feature_on(Some(step_worker(current)));
+        let assembly = steps
+            .iter()
+            .filter(|s| same_worker(s, current) && s.assembly.is_some())
+            .max_by_key(|s| s.id)
+            .and_then(|s| {
+                s.assembly
+                    .as_ref()
+                    .and_then(|a| a.lock().ok().map(|a| a.clone()))
+            });
+        Some((step, assembly))
+    }
+
+    pub fn plan_work(&self, total: u64, work_total: u64) {
+        if let Ok(mut job) = self.job.lock() {
+            *job = Some(WorkProgress {
+                done: 0,
+                total,
+                work_done: 0,
+                work_total,
+            });
+        }
+        self.emit(None, false, false);
+    }
+
+    pub fn finish_work(&self, weight: u64) {
+        if let Ok(mut job) = self.job.lock() {
+            if let Some(job) = job.as_mut() {
+                job.done = job.done.saturating_add(1).min(job.total);
+                job.work_done = job.work_done.saturating_add(weight).min(job.work_total);
+            }
+        }
+        self.emit(None, false, false);
+    }
+
+    pub fn assembly_part_done(&self) {
+        if let Ok(mut assemblies) = self.assemblies.lock() {
+            if let Some(scope) = assemblies.last_mut() {
+                if let Ok(mut assembly) = scope.lock() {
+                    assembly.done = assembly.done.saturating_add(1).min(assembly.total);
+                }
+            }
+        }
+        self.emit(None, false, false);
+    }
+
+    pub fn begin_assembly(&self, name: &str, total: u64) {
+        let key = self
+            .next_step
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        self.begin_assembly_for(usize::try_from(key).unwrap_or(usize::MAX), name, total);
+    }
+
+    pub fn begin_assembly_for(&self, key: usize, name: &str, total: u64) {
+        if let Some(scope) = self.assembly_scope(key, name, total) {
+            if let Ok(mut assemblies) = self.assemblies.lock() {
+                assemblies.push(scope);
+            }
+        }
+        self.emit(None, false, false);
+    }
+
+    pub fn end_assembly(&self) {
+        self.emit(None, false, false);
+        if let Ok(mut assemblies) = self.assemblies.lock() {
+            assemblies.pop();
+        }
+    }
+
     /// Set the number of unique designs once discovery is complete. Do not count placements.
     pub fn designs_total(&self, total: u64) {
         self.total.store(total, Ordering::Relaxed);
@@ -555,49 +761,40 @@ impl<'a> Progress<'a> {
                 self.read.store(read.saturating_add(1), Ordering::Relaxed);
             }
             let total = self.total.load(Ordering::Relaxed);
+            let (running, assembly) = self.current_step().unzip();
             (self.callback)(ProgressEvent {
                 stage: *stage,
                 elapsed_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 designs_read: self.read.load(Ordering::Relaxed),
                 designs_total: (total != u64::MAX).then_some(total),
-                heartbeat,
-                running: self
-                    .steps
+                job: self
+                    .job
                     .lock()
                     .ok()
-                    .and_then(|steps| {
-                        // Only the innermost step on each worker is currently running.
-                        steps
-                            .iter()
-                            .filter(|s| {
-                                !steps
-                                    .iter()
-                                    .any(|other| same_worker(other, s) && other.id > s.id)
-                            })
-                            .min_by_key(|s| s.started)
-                            .map(|s| {
-                                let mut step = s.step.clone();
-                                step.elapsed_ms = u64::try_from(s.started.elapsed().as_millis())
-                                    .unwrap_or(u64::MAX);
-                                step.feature = self.feature_on(Some(step_worker(s)));
-                                step
-                            })
+                    .and_then(|job| job.clone())
+                    .map(Box::new),
+                assembly: assembly.flatten().or_else(|| {
+                    self.assemblies
+                        .lock()
+                        .ok()
+                        .and_then(|a| a.last().and_then(|a| a.lock().ok().map(|a| a.clone())))
+                }),
+                heartbeat,
+                running: running.or_else(|| {
+                    Some(RunningStep {
+                        kind: StepKind::stage(*stage),
+                        name: None,
+                        elapsed_ms: self
+                            .stage_started
+                            .lock()
+                            .map(|s| u64::try_from(s.elapsed().as_millis()).unwrap_or(u64::MAX))
+                            .unwrap_or(0),
+                        usual_ms: self.stage_usual(StepKind::stage(*stage)),
+                        limit_ms: None,
+                        consequence: None,
+                        feature: self.feature_on(None),
                     })
-                    .or_else(|| {
-                        Some(RunningStep {
-                            kind: StepKind::stage(*stage),
-                            name: None,
-                            elapsed_ms: self
-                                .stage_started
-                                .lock()
-                                .map(|s| u64::try_from(s.elapsed().as_millis()).unwrap_or(u64::MAX))
-                                .unwrap_or(0),
-                            usual_ms: self.stage_usual(StepKind::stage(*stage)),
-                            limit_ms: None,
-                            consequence: None,
-                            feature: self.feature_on(None),
-                        })
-                    }),
+                }),
             });
         }
     }
@@ -606,6 +803,18 @@ impl<'a> Progress<'a> {
     /// its thread is joined before returning, also when work unwinds.
     pub fn run<T>(&self, work: impl FnOnce() -> T) -> T {
         self.run_every(Duration::from_secs(5), work)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn timer_tick(&self, beat: &mut Instant, interval: Duration) {
+        let now = self.feature_time();
+        if now.duration_since(*beat) >= interval {
+            *beat = now;
+            self.pending.store(false, Ordering::Relaxed);
+            self.heartbeat();
+        } else {
+            self.flush_feature();
+        }
     }
 
     /// Periodically flushes feature changes that were not emitted at once.
@@ -619,13 +828,7 @@ impl<'a> Progress<'a> {
                     receive.recv_timeout(interval.min(FEATURE_INTERVAL)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
-                    if beat.elapsed() >= interval {
-                        beat = Instant::now();
-                        self.pending.store(false, Ordering::Relaxed);
-                        self.heartbeat();
-                    } else {
-                        self.flush_feature();
-                    }
+                    self.timer_tick(&mut beat, interval);
                 }
             });
             let _stop = stop;
@@ -681,7 +884,7 @@ mod tests {
         progress.stage(Stage::Decode);
         receive.recv().unwrap();
         progress.run_every(Duration::from_millis(10), || {
-            let event = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+            let event = receive.recv_timeout(Duration::from_secs(30)).unwrap();
             assert!(event.heartbeat);
             assert_eq!(event.stage, Stage::Decode);
             assert!(event.elapsed_ms >= 10);
@@ -765,7 +968,7 @@ mod running_tests {
         let step = progress.step(StepKind::Preparing, Some("Bracket"), None, None);
         receive.recv().unwrap();
         progress.run_every(Duration::from_millis(15), || {
-            let event = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+            let event = receive.recv_timeout(Duration::from_secs(30)).unwrap();
             assert!(event.heartbeat);
             let running = event.running.as_ref().unwrap();
             assert_eq!(running.name.as_deref(), Some("Bracket"));
@@ -824,14 +1027,17 @@ mod running_tests {
         let events = Mutex::new(Vec::new());
         let callback = |event: ProgressEvent| events.lock().unwrap().push(event);
         let progress = Progress::new(&callback);
+        let now = Instant::now();
+        *progress.feature_now.lock().unwrap() = Some(now);
         let _step = progress.step(StepKind::Preparing, None, None, None);
         let timeline = progress.features(3);
         timeline.at(1, Some("Sketch"));
         timeline.at(2, Some("Extrude"));
         let before = events.lock().unwrap().len();
         // Make the timer flush due without waiting for wall-clock time.
-        *progress.feature_emitted.lock().unwrap() = Some(Instant::now() - FEATURE_INTERVAL);
-        progress.flush_feature();
+        *progress.feature_now.lock().unwrap() = Some(now + FEATURE_INTERVAL);
+        let mut beat = now;
+        progress.timer_tick(&mut beat, Duration::from_secs(5));
         assert_eq!(events.lock().unwrap().len(), before + 1);
         timeline.at(3, Some("Fillet"));
         assert_eq!(events.lock().unwrap().len(), before + 1);
@@ -843,6 +1049,8 @@ mod running_tests {
         let events = Mutex::new(Vec::new());
         let callback = |event: ProgressEvent| events.lock().unwrap().push(event);
         let progress = Progress::new(&callback);
+        let now = Instant::now();
+        *progress.feature_now.lock().unwrap() = Some(now);
         let feature = |events: &Mutex<Vec<ProgressEvent>>| {
             events
                 .lock()
@@ -867,16 +1075,27 @@ mod running_tests {
         for index in 2..=1000 {
             timeline.at(index, Some("Extrude 1"));
         }
-        assert!(events.lock().unwrap().len() - before <= 1);
-        progress.run_every(Duration::from_millis(400), || {
-            timeline.at(29, Some("Extrude 1"));
-            let started = Instant::now();
-            while feature(&events).map(|f| f.index) != Some(29) {
-                assert!(started.elapsed() < Duration::from_secs(2), "not flushed");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert!(!events.lock().unwrap().last().unwrap().heartbeat);
-        });
+        assert_eq!(events.lock().unwrap().len(), before);
+        timeline.at(29, Some("Extrude 1"));
+        let mut beat = now;
+        let interval = Duration::from_millis(400);
+        // A tick just before the feature interval must leave the update pending.
+        *progress.feature_now.lock().unwrap() =
+            Some(now + FEATURE_INTERVAL - Duration::from_nanos(1));
+        progress.timer_tick(&mut beat, interval);
+        assert_eq!(events.lock().unwrap().len(), before);
+        assert!(progress.pending.load(Ordering::Relaxed));
+        // The first due timer tick flushes the latest feature before a heartbeat is due.
+        *progress.feature_now.lock().unwrap() = Some(now + FEATURE_INTERVAL);
+        progress.timer_tick(&mut beat, interval);
+        assert_eq!(feature(&events).unwrap().index, 29);
+        assert_eq!(events.lock().unwrap().len(), before + 1);
+        assert!(!events.lock().unwrap().last().unwrap().heartbeat);
+        // The next tick is a heartbeat and retains the worker's current feature.
+        *progress.feature_now.lock().unwrap() = Some(now + interval);
+        progress.timer_tick(&mut beat, interval);
+        assert!(events.lock().unwrap().last().unwrap().heartbeat);
+        assert_eq!(feature(&events).unwrap().index, 29);
         {
             let _measuring = progress.measuring();
             assert!(feature(&events).unwrap().measured);
@@ -897,5 +1116,45 @@ mod running_tests {
         // Outside a timeline, measuring changes nothing.
         let _measuring = progress.measuring();
         assert_eq!(feature(&events), None);
+    }
+}
+
+#[cfg(test)]
+mod work_tests {
+    use super::*;
+    #[test]
+    fn nested_scopes_finish_monotonically() {
+        let events = Mutex::new(Vec::new());
+        let callback = |event| events.lock().unwrap().push(event);
+        let p = Progress::new(&callback);
+        p.plan_work(3, 13);
+        p.begin_assembly("Box", 2);
+        p.begin_assembly("Frame", 2);
+        p.finish_work(10);
+        p.assembly_part_done();
+        p.finish_work(2);
+        p.assembly_part_done();
+        p.end_assembly();
+        p.assembly_part_done();
+        p.finish_work(1);
+        p.assembly_part_done();
+        p.end_assembly();
+        let events = events.into_inner().unwrap();
+        let jobs: Vec<_> = events.iter().filter_map(|e| e.job.as_ref()).collect();
+        assert!(jobs
+            .windows(2)
+            .all(|pair| pair[0].work_done <= pair[1].work_done && pair[0].done <= pair[1].done));
+        assert_eq!(jobs.last().unwrap().work_done, 13);
+        for name in ["Box", "Frame"] {
+            let assemblies: Vec<_> = events
+                .iter()
+                .filter_map(|e| e.assembly.as_ref())
+                .filter(|a| a.name == name)
+                .collect();
+            assert!(assemblies
+                .windows(2)
+                .all(|pair| pair[0].done <= pair[1].done));
+            assert_eq!(assemblies.last().unwrap().done, 2);
+        }
     }
 }

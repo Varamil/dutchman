@@ -28,7 +28,7 @@
 use std::collections::BTreeMap;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{ExitCode, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -524,8 +524,19 @@ impl State {
     /// parts it finished. A part it was on when it stopped runs again.
     fn restore(&mut self) {
         let Ok(report) = report_from(&self.out) else {
+            if self.out.join("report.json").exists() {
+                eprintln!("The saved check could not be read. Rechecking this design; run the same command again if interrupted.");
+            }
             return;
         };
+        if report.pointer("/versions/dutchman").and_then(Value::as_str)
+            != Some(crate::BUILD_VERSION)
+            || report.pointer("/versions/cadmpeg").and_then(Value::as_str)
+                != Some(crate::anon::CADMPEG_VERSION)
+        {
+            eprintln!("The saved check is from another version. Rechecking this design; run the same command again if interrupted.");
+            return;
+        }
         self.geometry_checks = report
             .get("geometry_checks")
             .cloned()
@@ -606,7 +617,7 @@ impl State {
         skip: &[usize],
         on_event: &(dyn Fn(Event) + Sync),
     ) -> Result<Ended, String> {
-        let mut command = Command::new(program);
+        let mut command = dutchman_core::background_command(program);
         command.arg(WORKER_ARG).arg(&self.input);
         if !skip.is_empty() {
             command.arg("--skip").arg(
@@ -634,9 +645,13 @@ impl State {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|err| format!("cannot start the converter: {err}"))?;
+        dutchman_core::activity::pass_on(&mut command);
+        let mut child = dutchman_core::activity::Process::from_spawn(
+            worker::spawn_retrying(&mut command),
+            program,
+            "check the design",
+        )
+        .map_err(|err| format!("cannot start the converter: {err}"))?;
         let stderr = child.stderr.take();
         let (send, receive) = mpsc::channel::<Message>();
         let reader = std::thread::spawn(move || {
@@ -897,7 +912,7 @@ impl State {
         });
         let mut report = json!({
             "schema": SCHEMA,
-            "versions": {"dutchman": env!("CARGO_PKG_VERSION"), "cadmpeg": crate::anon::CADMPEG_VERSION},
+            "versions": {"dutchman": crate::BUILD_VERSION, "cadmpeg": crate::anon::CADMPEG_VERSION},
             "input": {"format": Format::from_path(&self.input).map(|f| f.id()), "size_class": size_class},
             "status": status,
             "limits": {"time_limit_s": self.settings.time_limit.as_secs_f64(),
@@ -924,6 +939,7 @@ impl State {
             "placement_checks": self.placement_checks,
             "geometry_checks": self.geometry_checks,
         });
+        crate::identity::add(&mut report);
         let advice = advice(&report);
         if let Some(fields) = report.as_object_mut() {
             fields.insert("advice".into(), Value::Array(advice));
@@ -970,24 +986,13 @@ fn killed_by_system(_status: Option<std::process::ExitStatus>) -> bool {
 }
 
 pub(crate) fn write_file(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
-    use std::io::Write;
-    let temporary = path.with_extension("tmp");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    if private {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    #[cfg(not(unix))]
-    let _ = private;
-    let mut file = options
-        .open(&temporary)
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    file.write_all(bytes)
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    drop(file);
-    std::fs::rename(&temporary, path).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    // A temporary file made fresh beside it, never a fixed `.tmp` name that could be a user's file.
+    let written = if private {
+        dutchman_core::safe_output::write_own_private(path, bytes)
+    } else {
+        dutchman_core::safe_output::write_own(path, bytes)
+    };
+    written.map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// What to do next, as fixed codes with the part number they are about.
@@ -1124,9 +1129,10 @@ fn megabytes(mb: u64) -> String {
 /// `report.txt`: the ranked summary, with part numbers only.
 pub fn text(report: &Value) -> String {
     let mut out = String::from(
-        "Dutchman diagnose report. Safe to share: it has part numbers, outcomes and sizes, and no\n\
-         names, paths or geometry. Do not share local-key.json or the design itself.\n\n",
+        "Dutchman diagnose report. Safe to share: it has part numbers, outcomes, and sizes and no\n\
+         names, paths, or geometry. Do not share local-key.json or the design itself.\n\n",
     );
+    out.insert_str(0, &format!("{}\n", crate::identity::header(report)));
     if let Some(note) = report.pointer("/bundle/summary").and_then(Value::as_str) {
         out.push_str(note);
         out.push_str("\n\n");
@@ -1528,24 +1534,38 @@ impl Drop for Sampler {
     }
 }
 
-/// A time limit as people type it: seconds (`90`, `0.5`), or with `s`, `m` or `h`.
+/// Accepted examples to show whenever a time limit cannot be read.
+pub const TIME_LIMIT_HELP: &str =
+    "Use a positive time in the range up to 31536000 seconds, such as 30, 30s, 1.5m, or 2h.";
+
+/// The longest time limit accepted: one year of seconds.
+const MAX_TIME_LIMIT_SECONDS: f64 = 31_536_000.0;
+
+/// A time limit in seconds or with a case-insensitive `s`, `m`, or `h` suffix.
 pub fn parse_duration(text: &str) -> Result<Duration, String> {
     let text = text.trim();
-    let (number, scale) = match text.chars().last() {
-        Some('s') => (&text[..text.len() - 1], 1.0),
-        Some('m') => (&text[..text.len() - 1], 60.0),
-        Some('h') => (&text[..text.len() - 1], 3600.0),
-        _ => (text, 1.0),
+    let (number, scale) = if let Some(number) = text.strip_suffix(['s', 'S']) {
+        (number, 1.0)
+    } else if let Some(number) = text.strip_suffix(['m', 'M']) {
+        (number, 60.0)
+    } else if let Some(number) = text.strip_suffix(['h', 'H']) {
+        (number, 3600.0)
+    } else {
+        (text, 1.0)
     };
     let value: f64 = number
         .trim()
         .parse()
-        .map_err(|_| format!("`{text}` is not a time: use seconds, or a number with s, m or h"))?;
-    if !value.is_finite() || value <= 0.0 {
-        return Err(format!("`{text}` is not a time above zero"));
+        .map_err(|_| TIME_LIMIT_HELP.to_owned())?;
+    let seconds = value * scale;
+    if !seconds.is_finite() || seconds <= 0.0 || seconds > MAX_TIME_LIMIT_SECONDS {
+        return Err(TIME_LIMIT_HELP.to_owned());
     }
-    Duration::try_from_secs_f64(value * scale)
-        .map_err(|_| "the time limit is too large; use a smaller number of seconds".to_owned())
+    let duration = Duration::try_from_secs_f64(seconds).map_err(|_| TIME_LIMIT_HELP.to_owned())?;
+    if duration.is_zero() {
+        return Err(TIME_LIMIT_HELP.to_owned());
+    }
+    Ok(duration)
 }
 
 #[cfg(test)]

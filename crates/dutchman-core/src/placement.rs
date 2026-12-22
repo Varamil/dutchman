@@ -1,7 +1,7 @@
-//! Rigid placements, row-major 3 × 4 (a rotation and a translation in millimetres), and the
+//! Rigid placements, row-major 3 × 4 (a rotation and a translation in millimeters), and the
 //! little arithmetic the assembly code needs on them.
 
-/// A rigid placement: rows of a rotation followed by a translation, in millimetres.
+/// A rigid placement: rows of a rotation followed by a translation, in millimeters.
 pub type Placement3x4 = [[f64; 4]; 3];
 
 /// The identity placement.
@@ -16,6 +16,14 @@ pub const MIRROR_X: Placement3x4 = [
     [-1.0, 0.0, 0.0, 0.0],
     [0.0, 1.0, 0.0, 0.0],
     [0.0, 0.0, 1.0, 0.0],
+];
+
+/// Rotation from a Y-up source coordinate system to SolidCraft's default Z-up
+/// coordinate system (+90° about +X: X -> X, Y -> Z, Z -> -Y).
+pub const STAND_UP_Y_TO_Z: Placement3x4 = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, -1.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
 ];
 
 /// Admit orthogonal placements within 1e-6, remove numeric drift, and factor out an X

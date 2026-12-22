@@ -1,0 +1,13 @@
+# cargo-nextest settings. CI runs `cargo nextest run --profile ci`; see CONTRIBUTING.md.
+[profile.ci]
+# A test that fails is run once more. One that passes only on the retry is reported as flaky
+# (job summary and the flaky-tests artifact) by scripts/ci-test-report.py.
+retries = 1
+fail-fast = false
+# A test still running after 15 minutes is stopped and fails, so a hang frees its runner
+# instead of holding it until the job times out.
+slow-timeout = { period = "60s", terminate-after = 15 }
+
+[profile.ci.junit]
+# Written to target/nextest/ci/junit.xml in the checkout, also when CARGO_TARGET_DIR is set.
+path = "junit.xml"

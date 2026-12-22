@@ -3,7 +3,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use super::{scoop::Failure, Install, Spec};
+use crate::i18n::Text;
 use crate::update::version;
+use crate::updates::say;
 
 const SCRIPT: &str = include_str!("msi-update.ps1");
 const RESULT: &str = "msi-update-result.json";
@@ -11,14 +13,32 @@ const RESULT: &str = "msi-update-result.json";
 #[cfg(windows)]
 pub(super) fn registered_folder() -> Option<PathBuf> {
     // Explicit UTF-8 avoids reg.exe's OEM encoding losing non-ASCII user names.
-    let output = Spec::new("powershell.exe", &[
-        "-NoProfile", "-NonInteractive", "-Command",
-        r#"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); (Get-ItemProperty -LiteralPath 'HKCU:\Software\Dutchman CAD\Dutchman Convert' -Name InstallDir -ErrorAction Stop).InstallDir"#,
-    ]).command().output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = std::str::from_utf8(&output.stdout).ok()?.trim();
+    let spec = Spec::new(
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r#"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); (Get-ItemProperty -LiteralPath 'HKCU:\Software\Dutchman CAD\Dutchman Convert' -Name InstallDir -ErrorAction Stop).InstallDir"#,
+        ],
+    );
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let captured = lines.clone();
+    super::run_for(
+        &spec,
+        "find where Dutchman is installed",
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+        std::sync::Arc::new(move |line| {
+            if let Ok(mut text) = captured.lock() {
+                if text.len() < 32768 {
+                    text.push_str(&line);
+                }
+            }
+        }),
+    )
+    .ok()?;
+    let text = lines.lock().ok()?;
+    let text = text.trim();
     (!text.is_empty()).then(|| PathBuf::from(text))
 }
 
@@ -28,21 +48,36 @@ pub(super) fn spawn(
     package: super::windows::Verified,
 ) -> Result<(), String> {
     let Install::Msi(installed) = install else {
-        return Err("This copy is not installed with the Windows installer.".into());
+        return Err(say(Text::UpdatePackageMsiNotInstaller, &[]));
     };
     let logs = dutchman::diagnostics::default_folder()?;
     let folder = package.folder;
     let msi = package.path;
     let helper = folder.path().join("msi-update.ps1");
-    std::fs::write(&helper, SCRIPT).map_err(|e| e.to_string())?;
+    std::fs::write(&helper, SCRIPT).map_err(|e| {
+        say(
+            Text::UpdatePackageMsiPrepareFailed,
+            &[("reason", &e.to_string())],
+        )
+    })?;
     let result = logs.join(RESULT);
     let log = logs.join("msi-update.log");
-    std::fs::write(&log, "Windows update is starting.\n").map_err(|e| e.to_string())?;
+    std::fs::write(&log, "Windows update is starting.\n").map_err(|e| {
+        say(
+            Text::UpdatePackageMsiPrepareFailed,
+            &[("reason", &e.to_string())],
+        )
+    })?;
     std::fs::write(
         &result,
         serde_json::json!({"tag": tag, "code": -1}).to_string(),
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| {
+        say(
+            Text::UpdatePackageMsiPrepareFailed,
+            &[("reason", &e.to_string())],
+        )
+    })?;
     let mut spec = Spec::new(
         "powershell.exe",
         &[
@@ -69,10 +104,15 @@ pub(super) fn spawn(
         tag.into(),
     ]);
     spec.detached = true;
-    spec.command().spawn().map_err(|e| {
-        let _ = std::fs::remove_file(&result);
-        format!("Could not start the installer helper: {e}. Open the release page.")
-    })?;
+    dutchman_core::activity::launch(&mut spec.command(), "start the installer helper").map_err(
+        |e| {
+            let _ = std::fs::remove_file(&result);
+            say(
+                Text::UpdatePackageMsiHelperStartFailed,
+                &[("reason", &e.to_string())],
+            )
+        },
+    )?;
     // The helper owns cleanup after the parent exits.
     let _ = folder.keep();
     Ok(())
@@ -107,11 +147,11 @@ fn read_result(folder: &Path) -> Option<Failure> {
             .and_then(|v| v.get("tag"))
             .and_then(|v| v.as_str())
             .filter(|tag| version(tag).is_some())
-            .unwrap_or(concat!("v", env!("CARGO_PKG_VERSION")))
+            .unwrap_or(&format!("v{}", dutchman::BUILD_VERSION))
             .into(),
-        error: format!(
-            "The Windows update did not finish. Read {} and open the release page to retry.",
-            folder.join("msi-update.log").display()
+        error: say(
+            Text::UpdatePackageMsiNotFinished,
+            &[("log", &folder.join("msi-update.log").display().to_string())],
         ),
         output: String::new(),
     })

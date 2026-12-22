@@ -18,6 +18,20 @@ use crate::{SolidCraftVersion, FORMAT};
 /// The timeline name of the original geometry in a history design.
 pub(crate) const ORIGINAL: &str = "Original geometry (imported)";
 
+/// The Remove feature that takes the bodies of a partial history away before its Import.
+pub(crate) const REMOVE: &str = "Remove converted bodies";
+
+/// The name of the Import holding what a partial history does not convert: the source's
+/// final shape, from the first feature the timeline does not hold.
+pub(crate) fn rest_name(_from: Option<&str>) -> String {
+    "Rest of the design".to_owned()
+}
+
+/// Whether an Import feature of that name holds the source's final shape.
+pub(crate) fn is_original_name(name: &str) -> bool {
+    name == ORIGINAL || name.starts_with("Rest of the design")
+}
+
 /// SolidCraft's longest component name.
 const MAX_COMPONENT_NAME: usize = 128;
 
@@ -28,17 +42,37 @@ const OCCURRENCE: u64 = 2;
 pub(crate) const FEATURE: u64 = 3;
 
 /// The identity placement, column-major.
-const IDENTITY: [[f64; 4]; 4] = [
+pub(crate) const IDENTITY: [[f64; 4]; 4] = [
     [1.0, 0.0, 0.0, 0.0],
     [0.0, 1.0, 0.0, 0.0],
     [0.0, 0.0, 1.0, 0.0],
     [0.0, 0.0, 0.0, 1.0],
 ];
 
+/// A row-major 3 × 4 rigid transform as SolidCraft's column-major 4 × 4.
+pub(crate) const fn column_major(rows: &[[f64; 4]; 3]) -> [[f64; 4]; 4] {
+    let [r0, r1, r2] = *rows;
+    let [a0, b0, c0, d0] = r0;
+    let [a1, b1, c1, d1] = r1;
+    let [a2, b2, c2, d2] = r2;
+    [
+        [a0, a1, a2, 0.0],
+        [b0, b1, b2, 0.0],
+        [c0, c1, c2, 0.0],
+        [d0, d1, d2, 1.0],
+    ]
+}
+
+/// Rotation from a Y-up source coordinate system to SolidCraft's default Z-up
+/// coordinate system (+90° about +X: X -> X, Y -> Z, Z -> -Y), column-major.
+pub(crate) const STAND_UP_Y_TO_Z: [[f64; 4]; 4] =
+    column_major(&dutchman_core::placement::STAND_UP_Y_TO_Z);
+
 /// A design holding the model as one Import feature in its own component, the STEP text kept
 /// in the container at `step_blob`.
-pub(crate) fn import_design(model: &Model, step_blob: &str) -> Value {
+pub(crate) fn import_design(model: &Model, step_blob: &str, stand_up: bool) -> Value {
     let component = component_name(&model.name);
+    let transform = if stand_up { STAND_UP_Y_TO_Z } else { IDENTITY };
     json!({
         "format": FORMAT,
         "name": model.name,
@@ -52,7 +86,7 @@ pub(crate) fn import_design(model: &Model, step_blob: &str) -> Value {
             "component": COMPONENT,
             "parent": 0,
             "grounded": false,
-            "transform": IDENTITY,
+            "transform": transform,
         }],
         "features": [import_feature(model, FEATURE, &feature_name(model), Some(COMPONENT), false, step_blob)],
     })
@@ -60,6 +94,14 @@ pub(crate) fn import_design(model: &Model, step_blob: &str) -> Value {
 
 /// Applies explicit import body names and their definition-level looks.
 pub(crate) fn import_looks(doc: &mut Value, looks: &History) {
+    if !looks.hidden_bodies.is_empty() {
+        if let Some(fields) = doc.as_object_mut() {
+            let visibility = fields.entry("visibility").or_insert_with(|| json!({}));
+            if let Some(visibility) = visibility.as_object_mut() {
+                visibility.insert("hidden_bodies".to_owned(), json!(looks.hidden_bodies));
+            }
+        }
+    }
     if let Some(names) = looks.import_body_names() {
         if let Some(fields) = doc
             .get_mut("features")
@@ -81,16 +123,27 @@ pub(crate) fn import_looks(doc: &mut Value, looks: &History) {
     }
 }
 
-/// Names and colours the visible final shape beside an editable history copy.
+/// Names and colors the visible final shape beside an editable history copy.
 pub(crate) fn original_looks(doc: &mut Value, looks: &History) {
+    if !looks.hidden_bodies.is_empty() {
+        if let Some(fields) = doc.as_object_mut() {
+            let visibility = fields.entry("visibility").or_insert_with(|| json!({}));
+            if let Some(visibility) = visibility.as_object_mut() {
+                visibility.insert("hidden_bodies".to_owned(), json!(looks.hidden_bodies));
+            }
+        }
+    }
     if let Some(names) = looks.import_body_names() {
         if let Some(fields) = doc
             .get_mut("features")
             .and_then(Value::as_array_mut)
             .and_then(|features| {
-                features
-                    .iter_mut()
-                    .find(|f| f.get("name").and_then(Value::as_str) == Some(ORIGINAL))
+                features.iter_mut().rev().find(|f| {
+                    f.get("type").and_then(Value::as_str) == Some("import")
+                        && f.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_original_name)
+                })
             })
             .and_then(Value::as_object_mut)
         {
@@ -128,10 +181,22 @@ pub(crate) fn original_looks(doc: &mut Value, looks: &History) {
     }
 }
 
+/// A reader can opt in to retaining parameters without a mapped sketch.
+fn retain_parameters(model: &Model) -> bool {
+    model.ir.model.parameters.iter().any(|parameter| {
+        parameter
+            .properties
+            .get("retain_without_sketches")
+            .map(String::as_str)
+            == Some("true")
+    })
+}
+
 /// Appends mapped sketches to the import's component, hidden but editable. Parameters stay
 /// available to their dimensions; none of the body-building history is retained.
-pub(crate) fn keep_sketches(doc: &mut Value, references: &History) {
-    if references.features.is_empty() {
+pub(crate) fn keep_sketches(doc: &mut Value, references: &History, model: &Model) {
+    if references.features.is_empty() && (!retain_parameters(model) || references.params.is_empty())
+    {
         return;
     }
     let mut references = references.clone();
@@ -147,21 +212,11 @@ pub(crate) fn keep_sketches(doc: &mut Value, references: &History) {
     if let Some(fields) = doc.as_object_mut() {
         fields.insert("params".to_owned(), json!(references.params));
         fields.insert("next_id".to_owned(), json!(references.next_id));
-        fields.insert("visibility".to_owned(), json!({"hidden_sketches": hidden}));
-    }
-}
-
-/// A row-major 3 × 4 rigid transform as SolidCraft's column-major 4 × 4.
-pub(crate) fn column_major(rows: &[[f64; 4]; 3]) -> [[f64; 4]; 4] {
-    let mut out = IDENTITY;
-    for (column, out_column) in out.iter_mut().enumerate() {
-        for (row, values) in rows.iter().enumerate() {
-            if let (Some(cell), Some(value)) = (out_column.get_mut(row), values.get(column)) {
-                *cell = *value;
-            }
+        let visibility = fields.entry("visibility").or_insert_with(|| json!({}));
+        if let Some(visibility) = visibility.as_object_mut() {
+            visibility.insert("hidden_sketches".to_owned(), json!(hidden));
         }
     }
-    out
 }
 
 /// Which side of a history design is live.
@@ -171,8 +226,13 @@ pub(crate) enum Live {
     History,
     /// As `History`, for a history that already is the original geometry, which is left out.
     Whole,
-    /// Editable history in a hidden component; the final original remains visible.
+    /// The editable history, then a Remove of the bodies it made, then the original as one
+    /// Import named for the feature it starts at, all in the part's own component.
     Partial,
+    /// Editable history in a hidden component; the final original remains visible. Written
+    /// for a partial history whose bodies SolidCraft could not name, or a SolidCraft without
+    /// the Remove feature.
+    PartialHidden,
     /// As `Partial`, for a whole history that could not be checked against the original.
     Unverified,
     /// The original geometry, with the history suppressed: what the replay is checked against.
@@ -200,16 +260,28 @@ pub(crate) fn history_design(
     step_blob: &str,
     live: Live,
     target: SolidCraftVersion,
+    stand_up: bool,
 ) -> Value {
     let mut history = history.clone();
+    let hidden = matches!(live, Live::PartialHidden | Live::Unverified);
+    let wrap_in_occurrence = hidden || stand_up;
     let component = history.next_id;
     let occurrence = component.saturating_add(1);
-    let hidden = matches!(live, Live::Partial | Live::Unverified);
-    if hidden {
+    if wrap_in_occurrence {
         history.relocate(0, component, "", &mut Default::default());
         history.next_id = occurrence.saturating_add(1);
     }
+    if live == Live::Partial {
+        // The bodies the history made are taken away before the imported shape, so their
+        // looks have nothing to color.
+        history.looks.clear();
+        history.face_looks.clear();
+    }
     let mut features = history.features.clone();
+    if hidden {
+        // The visible Import is the part; the hidden copy builds no second body.
+        crate::history::suppress_bodies(&mut features);
+    }
     if live == Live::Original {
         for feature in &mut features {
             if let Some(fields) = feature.as_object_mut() {
@@ -217,23 +289,81 @@ pub(crate) fn history_design(
             }
         }
     }
-    let original = history.next_id;
+    let mut original = history.next_id;
+    let removal = (live == Live::Partial)
+        .then(|| history.replayed_bodies.clone())
+        .flatten()
+        .filter(|bodies| !bodies.is_empty());
+    if let Some(bodies) = removal {
+        let mut remove = json!({
+            "id": original,
+            "name": REMOVE,
+            "type": "remove",
+            "suppressed": false,
+            "bodies": bodies,
+        });
+        if let (true, Some(fields)) = (wrap_in_occurrence, remove.as_object_mut()) {
+            fields.insert("component".to_owned(), json!(component));
+        }
+        features.push(remove);
+        original = original.saturating_add(1);
+    }
+    let original_name = if live == Live::Partial {
+        rest_name(history.rest_from.as_deref())
+    } else {
+        ORIGINAL.to_owned()
+    };
+    let (orig_component, orig_occurrence, original_feature_comp) = if hidden && stand_up {
+        let comp = original.saturating_add(1);
+        let occ = comp.saturating_add(1);
+        (Some(comp), Some(occ), Some(comp))
+    } else if wrap_in_occurrence && !hidden {
+        (None, None, Some(component))
+    } else {
+        (None, None, None)
+    };
     if live != Live::Whole {
         features.push(import_feature(
             model,
             original,
-            ORIGINAL,
-            None,
+            &original_name,
+            original_feature_comp,
             live == Live::History,
             step_blob,
         ));
     }
+    // With a stopped history, the sketches no kept feature builds on belong to features the
+    // import holds. They go in one folder after the import, so they do not read as failed
+    // features.
+    let folded = if live == Live::Partial {
+        history.folded_sketches()
+    } else {
+        Vec::new()
+    };
+    if !folded.is_empty() {
+        let is_folded = |feature: &Value| {
+            feature
+                .get("id")
+                .and_then(Value::as_u64)
+                .is_some_and(|id| folded.contains(&id))
+        };
+        let (moved, mut kept): (Vec<Value>, Vec<Value>) = features.into_iter().partition(is_folded);
+        kept.extend(moved);
+        features = kept;
+    }
+    let next_id = if let Some(occ) = orig_occurrence {
+        occ.saturating_add(1)
+    } else if live == Live::Whole && wrap_in_occurrence {
+        history.next_id
+    } else {
+        original.saturating_add(1)
+    };
     let mut doc = json!({
         "format": FORMAT,
         "name": model.name,
         "units": "mm",
         "params": history.params,
-        "next_id": original.saturating_add(1),
+        "next_id": next_id,
         "features": features,
     });
     if let (Some(first), Some(fields)) = (history.sheet_rules.first(), doc.as_object_mut()) {
@@ -242,43 +372,101 @@ pub(crate) fn history_design(
             json!({"active": first.get("name"), "rules": history.sheet_rules}),
         );
     }
-    if let (true, Some(fields)) = (hidden, doc.as_object_mut()) {
-        let part = if live == Live::Unverified {
-            "Editable history (unverified)"
-        } else {
-            "Editable history (partial)"
-        };
+    let mut next_id = next_id;
+    if let (false, Some(fields)) = (folded.is_empty(), doc.as_object_mut()) {
         fields.insert(
-            "components".to_owned(),
-            json!([editable_history_component(component, part, 0, target)]),
+            "timeline_groups".to_owned(),
+            json!([{
+                "id": next_id,
+                "name": FOLDED_NAME,
+                "features": folded,
+                "parent": null,
+            }]),
         );
-        fields.insert("occurrences".to_owned(), json!([{"id": occurrence, "name": format!("{part}:1"), "component": component, "parent": 0, "grounded": true, "transform": IDENTITY}]));
-        let sketches: Vec<Value> = history
-            .features
-            .iter()
-            .filter(|f| f.get("type").and_then(Value::as_str) == Some("sketch"))
-            .filter_map(|f| f.get("id").cloned())
-            .collect();
-        let mut visibility = serde_json::Map::new();
-        visibility.insert("hidden_occurrences".to_owned(), json!([[occurrence]]));
-        visibility.insert("hidden_sketches".to_owned(), json!(sketches));
-        if !history.hidden_bodies.is_empty() {
-            visibility.insert("hidden_bodies".to_owned(), json!(history.hidden_bodies));
+        next_id = next_id.saturating_add(1);
+        fields.insert("next_id".to_owned(), json!(next_id));
+    }
+    if let (true, Some(fields)) = (wrap_in_occurrence, doc.as_object_mut()) {
+        if hidden {
+            let part = if live == Live::Unverified {
+                "Editable history (unverified)"
+            } else {
+                "Editable history (partial)"
+            };
+            let hist_transform = if stand_up { STAND_UP_Y_TO_Z } else { IDENTITY };
+            let mut components = vec![editable_history_component(component, part, 0, target)];
+            let mut occurrences = vec![json!({
+                "id": occurrence,
+                "name": format!("{part}:1"),
+                "component": component,
+                "parent": 0,
+                "grounded": true,
+                "transform": hist_transform,
+            })];
+            if let (Some(orig_comp), Some(orig_occ)) = (orig_component, orig_occurrence) {
+                let cname = component_name(&model.name);
+                components.push(json!({"id": orig_comp, "name": cname, "parent": 0}));
+                occurrences.push(json!({
+                    "id": orig_occ,
+                    "name": format!("{cname}:1"),
+                    "component": orig_comp,
+                    "parent": 0,
+                    "grounded": false,
+                    "transform": STAND_UP_Y_TO_Z,
+                }));
+            }
+            fields.insert("components".to_owned(), json!(components));
+            fields.insert("occurrences".to_owned(), json!(occurrences));
+            let sketches: Vec<Value> = history
+                .features
+                .iter()
+                .filter(|f| f.get("type").and_then(Value::as_str) == Some("sketch"))
+                .filter_map(|f| f.get("id").cloned())
+                .collect();
+            let mut visibility = serde_json::Map::new();
+            visibility.insert("hidden_occurrences".to_owned(), json!([[occurrence]]));
+            visibility.insert("hidden_sketches".to_owned(), json!(sketches));
+            if !history.hidden_bodies.is_empty() {
+                visibility.insert("hidden_bodies".to_owned(), json!(history.hidden_bodies));
+            }
+            fields.insert("visibility".to_owned(), Value::Object(visibility));
+        } else {
+            let cname = component_name(&model.name);
+            let components = vec![json!({"id": component, "name": cname, "parent": 0})];
+            let occurrences = vec![json!({
+                "id": occurrence,
+                "name": format!("{cname}:1"),
+                "component": component,
+                "parent": 0,
+                "grounded": false,
+                "transform": STAND_UP_Y_TO_Z,
+            })];
+            fields.insert("components".to_owned(), json!(components));
+            fields.insert("occurrences".to_owned(), json!(occurrences));
         }
-        fields.insert("visibility".to_owned(), Value::Object(visibility));
     }
     // A body the source hides stays hidden when the history rebuilds it.
     let rebuilt = matches!(live, Live::History | Live::Whole);
-    if let (true, false, Some(fields)) = (
-        rebuilt,
-        history.hidden_bodies.is_empty(),
-        doc.as_object_mut(),
-    ) {
-        fields.insert(
-            "visibility".to_owned(),
-            json!({"hidden_bodies": history.hidden_bodies}),
-        );
+    // A sketch the source hides stays hidden too, as does one no feature builds on.
+    let mut hidden_sketches = history.hidden_sketches();
+    for id in &folded {
+        if !hidden_sketches.contains(&json!(id)) {
+            hidden_sketches.push(json!(id));
+        }
     }
+    if let (true, Some(fields)) = (rebuilt || live == Live::Partial, doc.as_object_mut()) {
+        let mut visibility = serde_json::Map::new();
+        if rebuilt && !history.hidden_bodies.is_empty() {
+            visibility.insert("hidden_bodies".to_owned(), json!(history.hidden_bodies));
+        }
+        if !hidden_sketches.is_empty() {
+            visibility.insert("hidden_sketches".to_owned(), json!(hidden_sketches));
+        }
+        if !visibility.is_empty() {
+            fields.insert("visibility".to_owned(), Value::Object(visibility));
+        }
+    }
+
     let has_looks = !history.looks.is_empty() || !history.face_looks.is_empty();
     if let (true, Some(fields)) = (has_looks, doc.as_object_mut()) {
         let mut appearances = json!({"bodies": history.looks});
@@ -290,6 +478,19 @@ pub(crate) fn history_design(
         fields.insert("appearances".to_owned(), appearances);
     }
     doc
+}
+
+/// The name of the timeline folder holding the sketches of features the import holds.
+/// SolidCraft shows the folder's feature count beside its name, so the name carries none.
+pub(crate) const FOLDED_NAME: &str = "Source sketches";
+
+/// The report line for that folder. SolidCraft's folders keep no description or open state in
+/// the design, so the explanation goes here.
+pub(crate) fn folded_note(count: usize) -> String {
+    format!(
+        "{count} sketch(es) from the original file whose features are part of the imported shape \
+         are in the timeline folder \"{FOLDED_NAME}\", hidden; kept for reference, they build nothing here"
+    )
 }
 
 /// A hidden editable-history copy. Hiding its History bar entries leaves rebuilding and
@@ -378,7 +579,11 @@ pub(crate) fn report_unmapped(model: &Model, references: Option<&History>, repor
     } else {
         0
     };
-    let parameters = if references.is_some_and(|history| !history.features.is_empty()) {
+    let parameters = if retain_parameters(model) {
+        m.parameters
+            .len()
+            .saturating_sub(references.map_or(0, |history| history.params.len()))
+    } else if references.is_some_and(|history| !history.features.is_empty()) {
         0
     } else {
         m.parameters.len()
@@ -465,6 +670,9 @@ mod tests {
             source_file: None,
             assembly: None,
             source_step: None,
+            configuration_geometry: Default::default(),
+            merge_bodies: false,
+            openscad: None,
         }
     }
 
@@ -586,12 +794,13 @@ mod history_tests {
 
     fn history() -> History {
         History {
+            sketch_sources: Default::default(),
             default_bodies: Default::default(),
             stored_bodies: Default::default(),
             params: vec![json!({"name": "d1", "expr": "10 mm", "unit": "mm", "model": true})],
             features: vec![
                 json!({"id": 1, "name": "Sketch1", "type": "sketch", "suppressed": false}),
-                json!({"id": 2, "name": "Extrude1", "type": "extrude", "suppressed": false}),
+                json!({"id": 2, "name": "Extrude1", "type": "extrude", "sketch": 1, "suppressed": false}),
             ],
             looks: Default::default(),
             face_looks: Vec::new(),
@@ -605,12 +814,67 @@ mod history_tests {
             total: 2,
             blends: Vec::new(),
             hidden: Vec::new(),
+            shown: Vec::new(),
+            hides_absorbed: false,
             hidden_bodies: Vec::new(),
             unconfirmed: Default::default(),
             measured: Default::default(),
+            growth: Vec::new(),
             stop: None,
+            replayed_bodies: None,
+            rest_from: None,
             sources: Default::default(),
         }
+    }
+
+    #[test]
+    fn an_import_without_appearances_names_and_hides_a_source_hidden_body() {
+        let mut model = crate::testing::cube();
+        model.ir.geometry.bodies[0].visible = Some(false);
+        assert_eq!(crate::sheet_bodies(&model), 0);
+        let mut report = Report::default();
+        let step = crate::step::restate(&model, &mut report).unwrap();
+        let looks = crate::history::imported_restated(&model, &step, &mut report, false).unwrap();
+        assert_eq!(looks.hidden_bodies.len(), 1);
+        let mut doc = import_design(&model, "blobs/source.step", false);
+        import_looks(&mut doc, &looks);
+        assert_eq!(
+            doc["visibility"]["hidden_bodies"],
+            json!(looks.hidden_bodies)
+        );
+        assert!(doc["features"][0]["body_names"].is_array());
+    }
+
+    #[test]
+    fn imports_and_partial_originals_keep_hidden_bodies() {
+        let model = crate::testing::cube();
+        let looks = History {
+            hidden_bodies: vec!["Construction surface".into()],
+            features: vec![json!({"body_names": ["Solid", "Construction surface"]})],
+            ..Default::default()
+        };
+        for original in [false, true] {
+            let mut doc = import_design(&model, "blobs/source.step", false);
+            if original {
+                doc["features"][0]["name"] = json!(ORIGINAL);
+                original_looks(&mut doc, &looks);
+            } else {
+                import_looks(&mut doc, &looks);
+            }
+            assert_eq!(
+                doc["visibility"]["hidden_bodies"],
+                json!(["Construction surface"])
+            );
+            assert_eq!(
+                doc["features"][0]["body_names"],
+                json!(["Solid", "Construction surface"])
+            );
+        }
+        let mut doc = import_design(&model, "blobs/source.step", false);
+        let before = doc.clone();
+        import_looks(&mut doc, &History::default());
+        assert_eq!(doc, before);
+        assert!(doc.get("visibility").is_none());
     }
 
     #[test]
@@ -619,20 +883,126 @@ mod history_tests {
         let mut hiding = history();
         hiding.hidden_bodies = vec!["Body 2".to_owned()];
         let version = SolidCraftVersion::V0_30_0;
-        for live in [Live::History, Live::Whole, Live::Partial, Live::Unverified] {
-            let doc = history_design(&model, &hiding, "blobs/x.step", live, version);
-            assert_eq!(
-                doc["visibility"]["hidden_bodies"],
-                json!(["Body 2"]),
-                "{live:?}"
-            );
+        for stand_up in [false, true] {
+            for live in [
+                Live::History,
+                Live::Whole,
+                Live::PartialHidden,
+                Live::Unverified,
+            ] {
+                let doc = history_design(&model, &hiding, "blobs/x.step", live, version, stand_up);
+                assert_eq!(
+                    doc["visibility"]["hidden_bodies"],
+                    json!(["Body 2"]),
+                    "{live:?}, stand_up={stand_up}"
+                );
+                if matches!(live, Live::PartialHidden | Live::Unverified) {
+                    assert!(doc["visibility"]["hidden_occurrences"].is_array());
+                }
+            }
         }
         // Suppressed history builds nothing, so there is nothing to hide.
-        let doc = history_design(&model, &hiding, "blobs/x.step", Live::Original, version);
+        let doc = history_design(
+            &model,
+            &hiding,
+            "blobs/x.step",
+            Live::Original,
+            version,
+            false,
+        );
         assert!(doc.get("visibility").is_none());
+        // Sketches the source hides stay hidden when the history rebuilds them.
+        let mut hiding = history();
+        hiding.features = vec![
+            json!({"id": 1, "type": "sketch"}),
+            json!({"id": 2, "type": "sketch"}),
+            json!({"id": 3, "type": "extrude", "sketch": 1}),
+        ];
+        hiding.hides_absorbed = true;
+        let doc = history_design(
+            &model,
+            &hiding,
+            "blobs/x.step",
+            Live::History,
+            version,
+            false,
+        );
+        assert_eq!(doc["visibility"]["hidden_sketches"], json!([1, 2]));
+        hiding.shown = vec![1];
+        let doc = history_design(
+            &model,
+            &hiding,
+            "blobs/x.step",
+            Live::History,
+            version,
+            false,
+        );
+        assert_eq!(doc["visibility"]["hidden_sketches"], json!([2]));
         // Nothing hidden writes no visibility for a live history.
-        let doc = history_design(&model, &history(), "blobs/x.step", Live::History, version);
+        let doc = history_design(
+            &model,
+            &history(),
+            "blobs/x.step",
+            Live::History,
+            version,
+            false,
+        );
         assert!(doc.get("visibility").is_none());
+    }
+
+    #[test]
+    fn sketches_of_features_the_import_holds_go_in_one_folder_after_it() {
+        let model = crate::testing::cube();
+        let mut stopped = history();
+        stopped.features = vec![
+            json!({"id": 1, "type": "sketch", "name": "Used"}),
+            json!({"id": 2, "type": "sketch", "name": "Folded"}),
+            json!({"id": 3, "type": "extrude", "sketch": 1}),
+            json!({"id": 4, "type": "sketch", "name": "Folded too"}),
+        ];
+        stopped.hides_absorbed = true;
+        stopped.next_id = 5;
+        let doc = history_design(
+            &model,
+            &stopped,
+            "blobs/x.step",
+            Live::Partial,
+            SolidCraftVersion::V0_30_0,
+            false,
+        );
+        let ids: Vec<u64> = doc["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["id"].as_u64().unwrap())
+            .collect();
+        // The kept sketch and its extrude stay; the folded sketches follow the import.
+        assert_eq!(ids[..2], [1, 3]);
+        assert_eq!(ids[3..], [2, 4]);
+        let groups = doc["timeline_groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["name"], "Source sketches");
+        assert_eq!(groups[0]["features"], json!([2, 4]));
+        assert_eq!(groups[0]["parent"], Value::Null);
+        assert_eq!(
+            doc["next_id"].as_u64().unwrap(),
+            groups[0]["id"].as_u64().unwrap() + 1
+        );
+        // The consumed sketch is hidden where it is, as are the folded ones.
+        assert_eq!(doc["visibility"]["hidden_sketches"], json!([1, 2, 4]));
+        // No folder when every sketch is built on.
+        stopped.features.truncate(3);
+        stopped.features.remove(1);
+        let doc = history_design(
+            &model,
+            &stopped,
+            "blobs/x.step",
+            Live::Partial,
+            SolidCraftVersion::V0_30_0,
+            false,
+        );
+        assert!(doc.get("timeline_groups").is_none());
+        assert_eq!(doc["visibility"]["hidden_sketches"], json!([1]));
     }
 
     #[test]
@@ -640,19 +1010,56 @@ mod history_tests {
         let model = crate::testing::cube();
         for target in [
             "0.29.0", "0.30.0", "0.31.0", "0.40.0", "0.41.0", "0.42.0", "0.43.0", "0.44.0",
+            "0.45.0", "0.46.0", "0.47.0", "0.48.0", "0.49.0", "0.50.0", "0.51.0", "0.52.0",
+            "0.53.0", "0.54.0", "0.55.0", "0.56.0", "0.57.0", "0.58.0", "0.59.0", "0.60.0",
+            "0.61.0", "0.62.0", "0.63.0", "0.64.0", "0.65.0", "0.66.0", "0.67.0", "0.68.0",
+            "0.69.0",
         ] {
             let version = target.parse().unwrap();
             for live in [
-                Live::Partial,
+                Live::PartialHidden,
                 Live::Unverified,
                 Live::History,
                 Live::Whole,
                 Live::Original,
             ] {
-                let doc = history_design(&model, &history(), "blobs/x.step", live, version);
+                let doc = history_design(&model, &history(), "blobs/x.step", live, version, false);
                 assert_eq!(doc["format"], FORMAT);
-                // The newest targets keep format 23 and the 0.30 representation.
-                if matches!(target, "0.40.0" | "0.41.0" | "0.42.0" | "0.43.0" | "0.44.0") {
+                // SolidCraft 0.69 still opens our format 23
+                // and the 0.30 representation without a writer change.
+                if matches!(
+                    target,
+                    "0.40.0"
+                        | "0.41.0"
+                        | "0.42.0"
+                        | "0.43.0"
+                        | "0.44.0"
+                        | "0.45.0"
+                        | "0.46.0"
+                        | "0.47.0"
+                        | "0.48.0"
+                        | "0.49.0"
+                        | "0.50.0"
+                        | "0.51.0"
+                        | "0.52.0"
+                        | "0.53.0"
+                        | "0.54.0"
+                        | "0.55.0"
+                        | "0.56.0"
+                        | "0.57.0"
+                        | "0.58.0"
+                        | "0.59.0"
+                        | "0.60.0"
+                        | "0.61.0"
+                        | "0.62.0"
+                        | "0.63.0"
+                        | "0.64.0"
+                        | "0.65.0"
+                        | "0.66.0"
+                        | "0.67.0"
+                        | "0.68.0"
+                        | "0.69.0"
+                ) {
                     assert_eq!(
                         doc,
                         history_design(
@@ -661,21 +1068,23 @@ mod history_tests {
                             "blobs/x.step",
                             live,
                             SolidCraftVersion::V0_30_0,
+                            false,
                         )
                     );
                 }
-                if matches!(live, Live::Partial | Live::Unverified) {
+                if matches!(live, Live::PartialHidden | Live::Unverified) {
                     let component = &doc["components"][0];
                     assert_eq!(
                         component.get("history_hidden"),
                         (version >= SolidCraftVersion::V0_30_0).then_some(&Value::Bool(true))
                     );
                     assert_eq!(doc["visibility"]["hidden_occurrences"], json!([[4]]));
-                    assert!(doc["features"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .all(|f| f["suppressed"] == false));
+                    // The hidden copy builds no body of its own (the visible Import is
+                    // the part), but its sketches stay live and the Import stays visible.
+                    for f in doc["features"].as_array().unwrap() {
+                        let expected = f["type"] == "extrude";
+                        assert_eq!(f["suppressed"], expected, "{f}");
+                    }
                 } else {
                     assert!(doc.get("components").is_none());
                 }
@@ -692,6 +1101,7 @@ mod history_tests {
             "blobs/x.step",
             Live::History,
             SolidCraftVersion::default(),
+            false,
         );
         let features = doc["features"].as_array().unwrap();
         assert_eq!(features.len(), 3);
@@ -717,6 +1127,7 @@ mod history_tests {
             "",
             Live::Whole,
             SolidCraftVersion::default(),
+            false,
         );
         let features = doc["features"].as_array().unwrap();
         assert_eq!(features.len(), 2);
@@ -732,9 +1143,165 @@ mod history_tests {
             "blobs/x.step",
             Live::Original,
             SolidCraftVersion::default(),
+            false,
         );
         let features = doc["features"].as_array().unwrap();
         assert!(features.iter().take(2).all(|f| f["suppressed"] == true));
         assert_eq!(features.last().unwrap()["suppressed"], false);
+    }
+
+    #[test]
+    fn source_frame_comparisons_keep_axes_for_import_and_history() {
+        let model = crate::testing::cube();
+        // Deliberately off-origin and asymmetric: a centered cube hides axis swaps.
+        let source_centroid = [2.0, 3.0, 7.0];
+        for stand_up in [false, true] {
+            let docs = [
+                import_design(&model, "blobs/source.step", stand_up),
+                history_design(
+                    &model,
+                    &history(),
+                    "",
+                    Live::Whole,
+                    SolidCraftVersion::default(),
+                    stand_up,
+                ),
+            ];
+            for doc in docs {
+                // Unrotated live history stays at the document root.
+                let matrix: [[f64; 4]; 4] = if doc.get("occurrences").is_some() {
+                    serde_json::from_value(doc["occurrences"][0]["transform"].clone()).unwrap()
+                } else {
+                    assert!(!stand_up);
+                    IDENTITY
+                };
+                let placed: [f64; 3] = std::array::from_fn(|row| {
+                    matrix[3][row]
+                        + source_centroid
+                            .iter()
+                            .enumerate()
+                            .map(|(col, coordinate)| matrix[col][row] * coordinate)
+                            .sum::<f64>()
+                });
+                assert_eq!(
+                    placed,
+                    if stand_up {
+                        [2.0, -7.0, 3.0]
+                    } else {
+                        source_centroid
+                    }
+                );
+                assert_eq!(matrix[3], [0.0, 0.0, 0.0, 1.0]);
+            }
+        }
+    }
+
+    #[test]
+    fn stand_up_wraps_whole_history_in_rotated_occurrence() {
+        let model = crate::testing::cube();
+        let doc = history_design(
+            &model,
+            &history(),
+            "",
+            Live::Whole,
+            SolidCraftVersion::default(),
+            true,
+        );
+        let components = doc["components"].as_array().unwrap();
+        assert_eq!(components.len(), 1);
+        assert_eq!(components[0]["name"], "generated_unit_cube");
+        let occurrences = doc["occurrences"].as_array().unwrap();
+        assert_eq!(occurrences.len(), 1);
+        assert_eq!(occurrences[0]["transform"], json!(STAND_UP_Y_TO_Z));
+        let features = doc["features"].as_array().unwrap();
+        assert_eq!(features.len(), 2);
+        assert_eq!(features[0]["component"], components[0]["id"]);
+        assert_eq!(features[1]["component"], components[0]["id"]);
+    }
+
+    fn partial() -> History {
+        History {
+            replayed_bodies: Some(vec!["Body1".to_owned()]),
+            rest_from: Some("Hole 1".to_owned()),
+            stop: Some("feature \"Hole 1\": not mapped".to_owned()),
+            looks: [("Body1".to_owned(), json!({"name": "#ff0000"}))]
+                .into_iter()
+                .collect(),
+            ..history()
+        }
+    }
+
+    #[test]
+    fn a_partial_history_removes_its_bodies_then_imports_the_rest() {
+        let model = crate::testing::cube();
+        let doc = history_design(
+            &model,
+            &partial(),
+            "blobs/x.step",
+            Live::Partial,
+            SolidCraftVersion::default(),
+            false,
+        );
+        let features = doc["features"].as_array().unwrap();
+        assert_eq!(features.len(), 4);
+        assert!(features.iter().all(|f| f["suppressed"] == false));
+        let remove = &features[2];
+        assert_eq!(remove["type"], "remove");
+        assert_eq!(remove["id"], 3);
+        assert_eq!(remove["bodies"], json!(["Body1"]));
+        let rest = &features[3];
+        assert_eq!(rest["id"], 4);
+        assert_eq!(rest["type"], "import");
+        assert_eq!(rest["name"], "Rest of the design");
+        assert_eq!(rest["step_blob"], "blobs/x.step");
+        assert_eq!(doc["next_id"], 5);
+        // Nothing is hidden and no component stands in for the history.
+        assert!(doc.get("components").is_none());
+        assert!(doc.get("visibility").is_none());
+        assert!(doc.get("appearances").is_none());
+    }
+
+    #[test]
+    fn a_partial_history_stood_up_keeps_everything_in_the_part_component() {
+        let model = crate::testing::cube();
+        let doc = history_design(
+            &model,
+            &partial(),
+            "blobs/x.step",
+            Live::Partial,
+            SolidCraftVersion::default(),
+            true,
+        );
+        let components = doc["components"].as_array().unwrap();
+        assert_eq!(components.len(), 1);
+        assert_eq!(components[0]["name"], "generated_unit_cube");
+        assert_eq!(doc["occurrences"].as_array().unwrap().len(), 1);
+        assert!(doc.get("visibility").is_none());
+        let features = doc["features"].as_array().unwrap();
+        assert_eq!(features.len(), 4);
+        assert!(features
+            .iter()
+            .all(|f| f["component"] == components[0]["id"]));
+        assert_eq!(features[2]["type"], "remove");
+        assert_eq!(features[3]["type"], "import");
+    }
+
+    #[test]
+    fn a_partial_history_that_made_no_body_removes_nothing() {
+        let model = crate::testing::cube();
+        let mut sketches = partial();
+        sketches.replayed_bodies = Some(Vec::new());
+        let doc = history_design(
+            &model,
+            &sketches,
+            "blobs/x.step",
+            Live::Partial,
+            SolidCraftVersion::default(),
+            false,
+        );
+        let features = doc["features"].as_array().unwrap();
+        assert_eq!(features.len(), 3);
+        assert!(features.iter().all(|f| f["type"] != "remove"));
+        assert_eq!(features[2]["name"], "Rest of the design");
     }
 }

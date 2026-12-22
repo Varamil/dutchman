@@ -3,6 +3,135 @@
 
 use super::*;
 
+fn stored_frame_fallback(id: &str) -> bool {
+    id.starts_with("f3d:") && id.ends_with("/stored-frame-occurrence")
+}
+
+/// A flattened design has no occurrence tree on which to record placement proof.
+/// The reader's aggregate findings overlap (an unread envelope can also have an
+/// unresolved path), so retain the largest count rather than adding them together.
+pub(crate) fn flattened_completeness(model: &Model, report: &Report) -> Option<Completeness> {
+    let unread = report
+        .losses()
+        .iter()
+        .filter(|loss| {
+            matches!(
+                loss.code.as_deref(),
+                Some(
+                    "f3d/assembly.local-occurrence-path-pose-unresolved"
+                        | "f3d/assembly.local-occurrence-envelope-native"
+                        | "f3d/assembly.stored-frame-occurrence"
+                )
+            )
+        })
+        .filter_map(|loss| loss.detail.split_whitespace().next()?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        .min(MAX_PLACEMENTS as u64);
+    let fallback = model
+        .ir
+        .model
+        .occurrences
+        .iter()
+        .filter(|row| stored_frame_fallback(row.id.as_str()))
+        .count() as u64;
+    let count = unread.max(fallback);
+    if count == 0 {
+        return None;
+    }
+    Some(Completeness {
+        // Geometry remains in its stored frame. A successful replay of that same
+        // flattened source cannot prove any of these occurrence positions.
+        unplaced: BTreeMap::from([(
+            "Local components with unreadable positions".to_owned(),
+            count,
+        )]),
+        ..Completeness::default()
+    })
+}
+
+/// Archive composition resolves the link to a member definition and carries its pose
+/// on the occurrence. The original xref record need not repeat that placement.
+fn resolved_archive_placement(row: &Value) -> bool {
+    scope(row) == Some("local")
+        && row
+            .pointer("/prototype/definition")
+            .and_then(Value::as_str)
+            .is_some_and(|id| {
+                products::is_member_identity(id)
+                    || id.starts_with("f3d:xref:product-definition#")
+                    || id.starts_with("f3d:archive:product-definition#")
+                    || serde_json::from_str::<Value>(id).ok().is_some_and(|key| {
+                        key.get(0).and_then(Value::as_str).is_some_and(|id| {
+                            products::is_member_identity(id)
+                                || id.starts_with("f3d:xref:product-definition#")
+                        })
+                    })
+            })
+        && transform(row)
+            .ok()
+            .is_some_and(|pose| crate::placement::rigid(&pose).is_ok())
+}
+
+/// Retain occurrence-level proof independently of the transform used by the writer.
+/// These are decoded native records and decode losses, never source bytes.
+pub(super) fn unproven(document: &Value, report: &Report) -> BTreeSet<String> {
+    let references: BTreeMap<&str, &Value> = document
+        .pointer("/native/f3d/xref_references")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some((r.get("id")?.as_str()?, r)))
+        .collect();
+    let failed_paths: BTreeSet<&str> = report
+        .losses()
+        .iter()
+        .filter_map(|loss| match loss.code.as_deref()? {
+            "f3d/xref.placement-undecoded" => loss
+                .detail
+                .split_once("external occurrence ")?
+                .1
+                .split_once(" has typed placement carrier")
+                .map(|(path, _)| path),
+            "f3d/xref.placement-identity-assumed" => loss
+                .detail
+                .split_once(": member ")?
+                .1
+                .split_once(" occurrence placement did not decode")
+                .map(|(path, _)| path),
+            _ => None,
+        })
+        .collect();
+    document
+        .pointer("/model/occurrences")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let id = row.get("id")?.as_str()?;
+            // The reader mints this occurrence when a body-owning local definition
+            // has no decoded occurrence. Its neutral identity is a fallback, unlike
+            // an admitted local carrier whose identity flag is a decoded placement.
+            if stored_frame_fallback(id) {
+                return Some(id.to_owned());
+            }
+            let reference = references.get(row.get("native_ref")?.as_str()?)?;
+            let missing = ["transform", "placement_source", "current_pose"]
+                .iter()
+                .all(|key| reference.get(*key).is_none_or(Value::is_null));
+            let failed = reference
+                .get("relative_path")
+                .and_then(Value::as_str)
+                .is_some_and(|path| failed_paths.contains(path));
+            if (missing && !resolved_archive_placement(row)) || failed {
+                row.get("id").and_then(Value::as_str).map(str::to_owned)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// The one source-precedence seam: displayed, current, then first placement.
 /// Smart admits the current branch only after joint, bounds, and instance checks.
 pub(super) fn select(
@@ -105,7 +234,7 @@ pub(super) fn select(
             continue;
         }
         if let Some(pose) = displayed.get(id) {
-            // Scene rows are already millimetres in the root design's world frame,
+            // Scene rows are already millimeters in the root design's world frame,
             // including bound occurrences inside inserted member documents.
             current.insert(*id, Pose::Document(None, *pose));
             display.insert((*id).to_owned());
@@ -492,7 +621,7 @@ fn world(
     Ok(placement)
 }
 
-/// Native pose rows are centimetres; absent transform is the identity form.
+/// Native pose rows are centimeters; absent transform is the identity form.
 fn native_transform(value: Option<&Value>) -> Result<Placement3x4, String> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return Ok(IDENTITY);
@@ -638,12 +767,14 @@ fn note_assumptions(
             .and_then(Value::as_str)
             .and_then(|native| records.get(native));
         let later = record.is_some_and(|(record, _)| present(record, "current_pose"));
-        let assumption = if record.is_some_and(|(record, external)| {
-            *external
-                && !later
-                && !present(record, "transform")
-                && !present(record, "placement_source")
-        }) {
+        let assumption = if stored_frame_fallback(id)
+            || record.is_some_and(|(record, external)| {
+                *external
+                    && !resolved_archive_placement(row)
+                    && !later
+                    && !present(record, "transform")
+                    && !present(record, "placement_source")
+            }) {
             PlacementAssumption::Identity
         } else if mode == crate::PartPositions::FirstPlaced {
             continue;
@@ -688,6 +819,9 @@ mod tests {
             source_file: None,
             assembly: None,
             source_step: None,
+            configuration_geometry: Default::default(),
+            merge_bodies: false,
+            openscad: None,
         }
     }
 
@@ -706,6 +840,28 @@ mod tests {
             .iter()
             .map(|(part, why)| (part.clone(), why.id()))
             .collect()
+    }
+
+    #[test]
+    fn resolved_member_pose_is_proven_without_a_duplicate_xref_pose() {
+        let mut row = occurrence("linked", None, "reference", 42.0);
+        row["prototype"] = json!({"kind":"local", "definition":"f3d:member@model:component#part"});
+        let document = json!({"model":{"occurrences":[row.clone()]},
+            "native":{"f3d":{"xref_references":[{"id":"reference", "relative_path":"Part.f3d"}]}}});
+        assert!(unproven(&document, &Report::default()).is_empty());
+        assert_eq!(transform(&row).unwrap(), at(42.0));
+        let mut report = Report::default();
+        report.push_coded(
+            Severity::Degraded,
+            "xref",
+            "f3d/xref.placement-undecoded",
+            "external occurrence Part.f3d has typed placement carrier 7 for roles []",
+        );
+        assert!(unproven(&document, &report).contains("linked"));
+        row["prototype"]["kind"] = json!("external");
+        let mut unresolved = document;
+        unresolved["model"]["occurrences"][0] = row;
+        assert!(unproven(&unresolved, &Report::default()).contains("linked"));
     }
 
     #[test]
@@ -992,6 +1148,9 @@ mod tests {
                 source_file: None,
                 assembly: None,
                 source_step: None,
+                configuration_geometry: Default::default(),
+                merge_bodies: false,
+                openscad: None,
             },
             &mut current,
             crate::PartPositions::LastShown,
@@ -1011,6 +1170,9 @@ mod tests {
                 source_file: None,
                 assembly: None,
                 source_step: None,
+                configuration_geometry: Default::default(),
+                merge_bodies: false,
+                openscad: None,
             },
             &mut stored,
             crate::PartPositions::FirstPlaced,

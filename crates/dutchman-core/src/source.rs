@@ -24,6 +24,31 @@ pub fn read(
     resolve: &dyn Fn(&str, &Path) -> Option<PathBuf>,
     report: &mut Report,
 ) -> Result<Model, Error> {
+    read_with_progress(
+        format,
+        name,
+        include_hidden,
+        part_positions,
+        reader,
+        resolve,
+        report,
+        None,
+    )
+}
+
+/// [`read`] that also tells `progress` when each file's decoding starts.
+#[cfg(feature = "source-reader")]
+#[allow(clippy::too_many_arguments)]
+pub fn read_with_progress(
+    format: Format,
+    name: &Path,
+    include_hidden: bool,
+    part_positions: crate::PartPositions,
+    reader: &SourceReader<'_>,
+    resolve: &dyn Fn(&str, &Path) -> Option<PathBuf>,
+    report: &mut Report,
+    progress: Option<&Progress<'_>>,
+) -> Result<Model, Error> {
     read_decoded(
         format,
         name,
@@ -41,7 +66,7 @@ pub fn read(
                 });
             }
             names::saw_path(path, report);
-            decode_source_bytes(format, path, &bytes, include_hidden, report, None)
+            decode_source_bytes(format, path, &bytes, include_hidden, report, progress)
         },
         resolve,
         report,
@@ -76,7 +101,16 @@ pub(crate) fn decode_source_bytes(
     if let Some(progress) = progress {
         progress.stage(Stage::Decode);
     }
-    let mut model = crate::decode::decode_with_progress(format, input, bytes, report, progress)?;
+    let model = crate::decode::decode_with_progress(format, input, bytes, report, progress)?;
+    finish_decoded(format, model, include_hidden, report)
+}
+
+pub(crate) fn finish_decoded(
+    format: Format,
+    mut model: Model,
+    include_hidden: bool,
+    report: &mut Report,
+) -> Result<Model, Error> {
     if matches!(format, Format::SolidWorksPart | Format::SolidWorksAssembly) {
         assembly::release_solidworks_display(&mut model, report);
     }
@@ -137,7 +171,7 @@ mod tests {
             if format == Format::SolidWorksPart {
                 return Ok(model);
             }
-            let mut wire = serde_json::to_value(&model.ir).unwrap();
+            let mut wire = crate::ir_wire::to_value(&model.ir).unwrap();
             let nested = path == Path::new("nested.sldasm");
             let member = if nested {
                 "cube.sldprt"
@@ -156,7 +190,7 @@ mod tests {
                 "path":[1,0], "binding":{"state":"bound","occurrence":"synthetic:assembly:occurrence#0"},
                 "transform":[[1,0,0,25],[0,1,0,0],[0,0,1,0],[0,0,0,1]]
             }]});
-            model.ir = cadmpeg_ir::CadIr::from_json(&wire.to_string()).unwrap();
+            model.ir = crate::test_products::read(&wire);
             Ok(model)
         };
         fn leaf_x(model: &Model) -> f64 {

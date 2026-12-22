@@ -1,8 +1,8 @@
 # eDrawings: what converts today, and what stands in the way
-The pinned cadmpeg revision does not include the eDrawings codec yet. Conversion is
-not supported yet in this build; the eDrawings decoding and conversion tests remain
-ignored until that upstream dependency is available. The tables below describe the
-planned conversion behavior once the codec is enabled.
+The pinned cadmpeg revision includes the eDrawings codec. It remains disabled in this
+build pending validation of decoding and conversion against that revision. Conversion is
+not supported yet in this build. The tables below describe the planned conversion behavior
+once the codec is enabled.
 
 Dutchman will read eDrawings parts (`.eprt`) and assemblies (`.easm`) through cadmpeg's
 `edrawings` codec (cadmpeg-registry's `edrawings` feature). Improvements to eDrawings decoding

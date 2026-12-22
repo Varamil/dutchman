@@ -1,0 +1,59 @@
+name: Site version
+
+# When a final release is published, checks that the public site (dutchmancad.xyz, repo
+# dutchman-cad/dutchman-cad.github.io) points at it. The site takes its version label and Arch
+# package link from the latest-release API, so only its fallbacks and the formats report are
+# pinned; this fails, and says which, when one is behind. It writes nothing and uses no secret.
+#
+# Dry run: gh workflow run site-version.yml --ref site-version-auto -f tag=vX.Y.Z
+# with the tag of any published final release (it reads the tag, never changes anything).
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published final release tag to check the site against (vX.Y.Z)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  site:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the site
+        run: scripts/check-site-version.sh "$TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Plugin catalogs (such as the community SolidCraft plugin list) take a release's first .zip
+  # as its plugin download. release.yml uploads dutchman-plugin.zip first; this checks that the
+  # published release still lists it first, and that the file is a plugin (plugin.json at its root).
+  plugin-first:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: The first .zip is the plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          first=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+            --jq '[.assets | sort_by(.id)[] | select(.name | endswith(".zip"))][0].name')
+          echo "First .zip asset of $TAG: $first"
+          if [[ "$first" != dutchman-plugin.zip ]]; then
+            echo "::error title=Plugin download::$TAG lists $first first; plugin catalogs would offer it instead of dutchman-plugin.zip."
+            exit 1
+          fi
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern dutchman-plugin.zip --dir /tmp/plugin
+          unzip -p /tmp/plugin/dutchman-plugin.zip plugin.json \
+            | python3 -c 'import json,sys; m=json.load(sys.stdin); assert m["id"] == "dutchman", m.get("id")'
+          echo "dutchman-plugin.zip is listed first and holds the Dutchman plugin.json."

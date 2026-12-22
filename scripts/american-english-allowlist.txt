@@ -1,0 +1,22 @@
+# File\tfragment\twhy. A hit inside the fragment is allowed (a fragment starting with = must be the whole line or string). Only for a stable interface name, a quote of another program, a proper name. See scripts/check-american-english.py.
+docs/json.md	replay.centre	JSON key of verification_tolerances.replay.centre
+crates/dutchman/src/mcp.rs	neighbours must be true or false	error naming the MCP tool argument
+docs/json.md	`neighbours`	JSON report scope value and MCP tool argument name
+crates/dutchman-core/src/refusal.rs	neighbouring face	SolidCraft's own refusal text, matched verbatim, and the stable refusal category id
+docs/plugin.md	control.cancelled	SolidCraft plugin control API name
+docs/json.md	fillet-overflows-neighbouring-face	stable refusal category id
+docs/troubleshooting.md	fillet-overflows-neighbouring-face	stable refusal category id
+NOTICE	licences/	name of the licenses/ folder in the release archives
+crates/dutchman-core/src/package.rs	#{colour}	format argument naming a Rust variable
+docs/mcp.md	older spelling `neighbours`	the old MCP argument spelling, still accepted
+release-notes/0.4.0.md	`replay.centre`	old JSON key, named in the breaking-changes note
+release-notes/0.4.0.md	`neighbours`	old MCP argument spelling, named in the breaking-changes note
+release-notes/0.4.0.md	`cancelled`	old status spelling, named in the breaking-changes note
+skills/dutchman-converting/SKILL.md	`neighbours`	MCP tool argument alias listed in the parameter inventory
+docs/mcp.md	`neighbours`	MCP tool argument alias listed in the parameter inventory
+crates/dutchman/src/mcp.rs	older spelling `neighbours`	legacy MCP argument name, still accepted
+crates/dutchman-core/src/parts.rs	with_neighbours	public Rust function name in a documentation link
+crates/dutchman-gui/src/fusion_export/job.rs	writes `cancelled`	legacy Fusion exporter protocol state, still accepted
+
+docs/mcp.md	notifications/cancelled	MCP protocol notification name
+skills/dutchman-converting/SKILL.md	notifications/cancelled	MCP protocol notification name

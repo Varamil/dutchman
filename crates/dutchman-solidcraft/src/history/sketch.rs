@@ -14,6 +14,11 @@ use super::{constraints, name, Context};
 /// Positions closer than this (mm) are one point.
 pub(super) const COINCIDENT: f64 = 1e-6;
 
+/// The widest gap between two source points that are still one point: Fusion's modeling
+/// tolerance. An arc's end comes from its angles and can miss the line that meets it by this
+/// much, and SolidCraft cannot extrude a profile left open there.
+const GAP: f64 = 1e-4;
+
 /// Directions closer than this are the same axis.
 pub(super) const PARALLEL: f64 = 1e-9;
 
@@ -79,7 +84,9 @@ impl Mapped {
     /// The SolidCraft curve the source entity `entity` became.
     pub(crate) fn curve(&self, entity: &str) -> Option<&Curve> {
         match self.shapes.get(entity)? {
-            Shape::Curve(curve) if curve.kind != "compound_conic" => Some(curve),
+            Shape::Curve(curve) if curve.kind != "compound_conic" || !curve.pieces.is_empty() => {
+                Some(curve)
+            }
             Shape::Curve(_) => None,
             Shape::Point(_) => None,
         }
@@ -107,6 +114,19 @@ pub(crate) fn map(
         .find(|row| row.get("id").and_then(Value::as_str) == Some(sketch_id))
         .ok_or("the sketch it binds is missing")?;
     let (plane, frame) = plane(sketch)?;
+    let source_origin = frame.origin;
+    let (plane, frame) = at_projected_origin(plane, frame, ctx);
+    if source_origin
+        .iter()
+        .zip(frame.origin)
+        .any(|(a, b)| (a - b).abs() > COINCIDENT)
+    {
+        report.push(
+            Severity::Degraded,
+            format!("sketch \"{}\"", name(feature).unwrap_or(sketch_id)),
+            "the datum-plane anchor was replaced by the projected model origin; check the sketch placement before editing",
+        );
+    }
     let entities: Vec<&Value> = ctx
         .arena("sketch_entities")
         .iter()
@@ -126,7 +146,12 @@ pub(crate) fn map(
     let super::crossing::Demoted {
         mut crossing,
         stray,
-    } = super::crossing::demoted(sketch, &entities, ctx.arena("features"));
+    } = super::crossing::demoted(
+        sketch,
+        &entities,
+        ctx.arena("features"),
+        crate::VersionGate::PinchedRegion.supported(ctx.target_version),
+    );
     let stray_count = stray.difference(&crossing).count();
     let crossing_count = crossing.len();
     crossing.extend(stray);
@@ -138,20 +163,36 @@ pub(crate) fn map(
             .get("id")
             .and_then(Value::as_str)
             .is_some_and(|id| crossing.contains(id));
+        let entity_name = entity
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("unnamed");
+        let failure = |why| format!("sketch entity \"{entity_name}\": {why}");
         if is_crossing {
             let mut construction = entity.clone();
             if let Some(fields) = construction.as_object_mut() {
                 fields.insert("construction".to_owned(), Value::Bool(true));
             }
-            builder.entity(&construction, report)?;
+            builder.entity(&construction, report).map_err(failure)?;
         } else {
-            builder.entity(entity, report)?;
+            builder.entity(entity, report).map_err(failure)?;
         }
     }
     let id = ctx.id();
     let name = name(feature)
         .map(str::to_owned)
         .unwrap_or_else(|| format!("Sketch{id}"));
+    if builder.point_displacement > 0.0 {
+        report.push(
+            Severity::Degraded,
+            format!("sketch \"{name}\""),
+            format!(
+                "sharing sketch endpoints moved a defining point by up to {} mm; \
+                 check the sketch's closed regions before editing",
+                builder.point_displacement,
+            ),
+        );
+    }
     if stray_count > 0 {
         report.push(
             Severity::Info,
@@ -239,17 +280,33 @@ pub(crate) fn map(
             shapes: builder.shapes.clone(),
         },
     );
+    let mut sketch = json!({
+        "points": builder.points,
+        "curves": builder.curves,
+        "constraints": constraints,
+    });
+    if !builder.links.is_empty() {
+        // The letters' own ids come after every id written here.
+        let counter = |prefix: &str| builder.counters.get(prefix).copied().unwrap_or(0);
+        if let Some(fields) = sketch.as_object_mut() {
+            fields.insert("links".to_owned(), Value::Array(builder.links.clone()));
+            fields.insert(
+                "counters".to_owned(),
+                json!({
+                    "j": builder.links.len(),
+                    "l": counter("l"),
+                    "p": counter("p"),
+                }),
+            );
+        }
+    }
     Ok(json!({
         "id": id,
         "name": name,
         "type": "sketch",
         "suppressed": false,
         "plane": plane,
-        "sketch": {
-            "points": builder.points,
-            "curves": builder.curves,
-            "constraints": constraints,
-        },
+        "sketch": sketch,
     }))
 }
 
@@ -543,6 +600,11 @@ fn plane(sketch: &Value) -> Result<(Value, Frame), String> {
     }
     let frame = placement.get("frame").unwrap_or(&Value::Null);
     let origin = v3(frame.get("origin")).ok_or("its plane has no origin")?;
+    crate::container::validate_numbers(&json!({"origin": origin}), "sketch plane", "").map_err(
+        |_| {
+            "numeric-range guard: sketch plane origin exceeds the supported length range".to_owned()
+        },
+    )?;
     let normal = unit(v3(frame.get("normal")).ok_or("its plane has no normal")?)
         .ok_or("its plane's normal is zero")?;
     let x = unit(v3(frame.get("u_axis")).ok_or("its plane has no u axis")?)
@@ -579,6 +641,69 @@ fn plane(sketch: &Value) -> Result<(Value, Frame), String> {
     ))
 }
 
+/// A Fusion sketch's coordinates start at the model origin projected onto its plane. The frame
+/// of a sketch on a construction plane can carry the plane's own anchor point instead (a plane
+/// offset from an origin plane whose anchor lies far along it), which moves every profile by the
+/// anchor's in-plane part, so a cut through it misses its body. A frame that is exactly an
+/// earlier datum plane's own anchor is put back at the projected origin; a moved sketch, whose
+/// origin is its own, never matches one.
+fn at_projected_origin(plane: Value, frame: Frame, ctx: &Context) -> (Value, Frame) {
+    let height = dot(frame.origin, frame.normal);
+    let projected = [
+        frame.normal[0] * height,
+        frame.normal[1] * height,
+        frame.normal[2] * height,
+    ];
+    let anchored = frame
+        .origin
+        .iter()
+        .zip(projected)
+        .any(|(origin, projected)| (origin - projected).abs() > COINCIDENT)
+        && ctx.planes.values().any(|datum| {
+            dot(datum.normal, frame.normal).abs() > 1.0 - PARALLEL
+                && datum
+                    .origin
+                    .iter()
+                    .zip(frame.origin)
+                    .all(|(a, b)| (a - b).abs() <= COINCIDENT)
+        });
+    if !anchored {
+        return (plane, frame);
+    }
+    let named = plane.get("type").and_then(Value::as_str) == Some("origin");
+    let plane = if named {
+        plane
+    } else {
+        json!({"type": "custom", "plane": {"origin": projected, "x_dir": frame.x, "y_dir": frame.y}})
+    };
+    (
+        plane,
+        Frame {
+            origin: projected,
+            ..frame
+        },
+    )
+}
+
+/// Convert native sketch samples to model space before any emitted-plane rotation.
+/// `follow_plane` may turn the written axes and coordinates together; native UV samples
+/// must keep the original resolved frame when they are used for geometric ray proofs.
+pub(super) fn source_points(sketch: &Value, points: &[P2]) -> Option<Vec<V3>> {
+    let (_, Frame { origin, x, y, .. }) = plane(sketch).ok()?;
+    Some(
+        points
+            .iter()
+            .map(|&[u, v]| {
+                let mut point = origin;
+                for ((coordinate, x), y) in point.iter_mut().zip(x).zip(y) {
+                    *coordinate += u * x + v * y;
+                }
+                point
+            })
+            .collect(),
+    )
+}
+
 /// What a source sketch entity became.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Shape {
@@ -599,7 +724,7 @@ pub(crate) struct Curve {
     pub(crate) id: String,
     /// The SolidCraft curve family, including ellipses, splines and conics.
     pub(crate) kind: &'static str,
-    /// Point indices of the source start, end and centre, where it has them.
+    /// Point indices of the source start, end and center, where it has them.
     pub(crate) start: Option<usize>,
     pub(crate) end: Option<usize>,
     pub(crate) center: Option<usize>,
@@ -626,6 +751,8 @@ pub(crate) struct Builder {
     curves: Vec<Value>,
     /// Continuity relations introduced between exact spline pieces.
     joints: Vec<Value>,
+    /// Text links: SolidCraft sets the letters as outlines when it opens the sketch.
+    links: Vec<Value>,
     /// The last number used per point or curve id prefix (conics use `q` to avoid constraint ids).
     counters: BTreeMap<&'static str, u64>,
     /// Largest displacement of a defining point when reusing an emitted point (mm).
@@ -642,6 +769,7 @@ impl Default for Builder {
             endpoint_refs: Vec::new(),
             curves: Vec::new(),
             joints: Vec::new(),
+            links: Vec::new(),
             counters: BTreeMap::new(),
             point_displacement: 0.0,
             shapes: BTreeMap::new(),
@@ -675,7 +803,9 @@ impl Builder {
                 .iter()
                 .enumerate()
                 .skip(1)
-                .find(|(_, at)| distance(**at, pos) <= COINCIDENT)
+                .map(|(index, at)| (index, distance(*at, pos)))
+                .filter(|(_, away)| *away <= GAP)
+                .min_by(|(_, a), (_, b)| a.total_cmp(b))
                 .map(|(index, _)| index)
         });
         let index = index.unwrap_or_else(|| {
@@ -696,6 +826,21 @@ impl Builder {
         index
     }
 
+    /// Moves a shared point onto an arc's end: the line that meets it can follow, while an
+    /// arc end off its own radius makes SolidCraft's solver shift the rest of the sketch.
+    fn settle(&mut self, index: usize, pos: P2) {
+        let Some(written) = self.positions.get_mut(index).filter(|_| index != 0) else {
+            return;
+        };
+        if distance(*written, pos) <= COINCIDENT {
+            return;
+        }
+        *written = pos;
+        if let Some(point) = self.points.get_mut(index).and_then(Value::as_object_mut) {
+            point.insert("pos".to_owned(), json!(pos));
+        }
+    }
+
     /// A new point at `pos`, never shared with another curve's.
     pub(crate) fn own_point(&mut self, pos: P2) -> usize {
         let id = self.fresh("p");
@@ -706,7 +851,7 @@ impl Builder {
     }
 
     /// Adds a curve, recording it as the one the source `entity` became. Its start, end and
-    /// centre are the `a`, `b` and `c` points of `kind`.
+    /// center are the `a`, `b` and `c` points of `kind`.
     pub(crate) fn curve(
         &mut self,
         entity: Option<&str>,
@@ -820,6 +965,13 @@ impl Builder {
             .map(|refs| refs.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
         let source = entity.get("id").and_then(Value::as_str);
+        if let Some(id) = source {
+            if self.shapes.contains_key(id) {
+                return Err(format!(
+                    "sketch entity \"{id}\" occurs more than once; resolve its duplicate identity before converting"
+                ));
+            }
+        }
         let geometry = entity.get("geometry").unwrap_or(&Value::Null);
         let kind = geometry
             .get("kind")
@@ -851,6 +1003,8 @@ impl Builder {
                 );
             }
             "reference_line" => {
+                // Infinite reference geometry is retained as a construction carrier,
+                // including for driven dimensions. It was never profile geometry.
                 let origin = p2(geometry.get("origin")).ok_or_else(bad)?;
                 let direction = p2(geometry.get("direction")).ok_or_else(bad)?;
                 let length = direction[0].hypot(direction[1]);
@@ -874,6 +1028,9 @@ impl Builder {
             "circle" => {
                 let center = p2(geometry.get("center")).ok_or_else(bad)?;
                 let radius = number(geometry.get("radius")).ok_or_else(bad)?;
+                if radius <= 0.0 {
+                    return Err("a sketch circle has no positive radius; repair the circle before converting".to_owned());
+                }
                 let c = self.point(center, None);
                 self.curve(
                     source,
@@ -888,6 +1045,10 @@ impl Builder {
                 let radius = number(geometry.get("radius")).ok_or_else(bad)?;
                 let start = number(geometry.get("start_angle")).ok_or_else(bad)?;
                 let end = number(geometry.get("end_angle")).ok_or_else(bad)?;
+                let sweep = (end - start).abs();
+                if radius <= 0.0 || sweep <= PARALLEL || sweep >= std::f64::consts::TAU {
+                    return Err("a sketch arc has a nonpositive radius, zero sweep, or at least one full turn; this arc is not supported yet, use a circle for a full turn".to_owned());
+                }
                 let at = |angle: f64| {
                     [
                         center[0] + radius * angle.cos(),
@@ -897,6 +1058,8 @@ impl Builder {
                 let c = self.point(center, None);
                 let a = self.point(at(start), refs.first().copied());
                 let b = self.point(at(end), refs.get(1).copied());
+                self.settle(a, at(start));
+                self.settle(b, at(end));
                 self.curve(
                     source,
                     "a",
@@ -1055,12 +1218,13 @@ impl Builder {
                     }
                     return Err(why.to_owned());
                 }
-                // One source curve can become several exact conics in the whole sketch.
-                // Do not expose just the first piece as a selectable whole source curve.
+                // Keep every exact piece under the source curve's identity so a region
+                // selects the whole arc, rather than just its first conic.
                 let count = 4usize;
                 let index = self.curves.len();
                 let mut ends = None;
                 let mut id = String::new();
+                let mut pieces = Vec::with_capacity(count);
                 for piece in 0..count {
                     let start = first + span * piece as f64 / count as f64;
                     let end = first + span * (piece + 1) as f64 / count as f64;
@@ -1093,6 +1257,23 @@ impl Builder {
                         json!({"type": "conic", "a": a, "b": b, "apex": apex, "rho": rho}),
                         &[],
                     );
+                    let piece_index = self.curves.len().saturating_sub(1);
+                    let piece_id = self
+                        .curves
+                        .get(piece_index)
+                        .and_then(|c| c.get("id"))
+                        .and_then(Value::as_str)
+                        .ok_or_else(bad)?
+                        .to_owned();
+                    pieces.push(Curve {
+                        pieces: Vec::new(),
+                        index: piece_index,
+                        id: piece_id,
+                        kind: "conic",
+                        start: Some(a),
+                        end: Some(b),
+                        center: None,
+                    });
                     if piece == 0 {
                         id = self
                             .curves
@@ -1111,7 +1292,7 @@ impl Builder {
                     self.shapes.insert(
                         source.to_owned(),
                         Shape::Curve(Curve {
-                            pieces: Vec::new(),
+                            pieces,
                             index,
                             id,
                             kind: "compound_conic",
@@ -1142,10 +1323,26 @@ impl Builder {
                 ),
                 Err(why) => return Err(why),
             },
-            "text" | "external_reference" | "native" => {
+            "text" => {
+                if let Some(mut link) = text_link(geometry, report)? {
+                    if let Some(fields) = link.as_object_mut() {
+                        fields.insert("id".to_owned(), json!(format!("j{}", self.links.len() + 1)));
+                    }
+                    if construction {
+                        report.push(
+                            Severity::Degraded,
+                            "sketch",
+                            "a construction sketch text is written as solid text".to_owned(),
+                        );
+                    }
+                    self.links.push(link);
+                }
+            }
+            "external_reference" | "native" => {
                 let why = match kind {
-                    "text" => "sketch text is not supported yet: source font metrics, width scaling and vertical anchoring cannot be preserved as solved outlines",
-                    "external_reference" => "an external sketch reference has no solved sketch-space geometry",
+                    "external_reference" => {
+                        "an external sketch reference has no solved sketch-space geometry"
+                    }
                     _ => "source-native sketch geometry has no resolved neutral curve",
                 };
                 if construction {
@@ -1167,6 +1364,108 @@ impl Builder {
         }
         Ok(())
     }
+}
+
+/// A SolidCraft text link for a source sketch text, reporting what it cannot state.
+///
+/// SolidCraft sets the letters when it opens the sketch, from the text, the font, the height
+/// (the capital height), the baseline start, the angle and the alignment. The source's
+/// width scaling and a medium weight have no counterpart.
+fn text_link(geometry: &Value, report: &mut Report) -> Result<Option<Value>, String> {
+    let bad = || "its text sketch curve is malformed".to_owned();
+    let text = geometry
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(bad)?;
+    let height = number(geometry.get("height"))
+        .filter(|height| *height > 0.0)
+        .ok_or_else(bad)?;
+    // A text laid out by references (along a curve, say) carries no placement of its own.
+    let Some(placement) = geometry.get("placement").filter(|value| !value.is_null()) else {
+        report.push(
+            Severity::Degraded,
+            "sketch",
+            "a sketch text has no stored placement (it follows a reference the reader does not \
+             resolve), so it is left out"
+                .to_owned(),
+        );
+        return Ok(None);
+    };
+    let at = p2(placement.get("anchor")).ok_or_else(bad)?;
+    let angle = number(placement.get("rotation")).unwrap_or(0.0);
+    let mut style = serde_json::Map::new();
+    let mut notes: Vec<&str> = Vec::new();
+    match number(geometry.get("font_weight")) {
+        Some(weight) if weight >= 700.0 => {
+            style.insert("bold".to_owned(), json!(true));
+        }
+        Some(weight) if weight > 450.0 => {
+            notes.push("a medium weight is set in the regular weight");
+        }
+        _ => {}
+    }
+    let kind_of = |key: &str| {
+        geometry
+            .get(key)
+            .filter(|value| !value.is_null())
+            .map(|value| value.get("kind").and_then(Value::as_str))
+    };
+    match kind_of("horizontal_alignment") {
+        Some(Some(kind @ ("left" | "center" | "right"))) => {
+            style.insert("align".to_owned(), json!(kind));
+        }
+        Some(_) => {
+            notes.push("a source horizontal alignment with no neutral meaning is set from the left")
+        }
+        None => {}
+    }
+    match kind_of("vertical_alignment") {
+        Some(Some(kind @ ("top" | "middle" | "bottom"))) => {
+            if kind != "middle" {
+                notes.push(
+                    "the source's top or bottom anchoring is set at the capitals' top or the \
+                     descenders' bottom, which can differ from the source's font box",
+                );
+            }
+            style.insert("vertical_align".to_owned(), json!(kind));
+        }
+        Some(_) => {
+            notes.push("a source vertical alignment with no neutral meaning is set on the baseline")
+        }
+        None => {}
+    }
+    if let Some(factor) = number(geometry.get("width_factor")) {
+        if (factor - 1.0).abs() > 1e-9 {
+            notes.push(
+                "the source's width scaling is not carried; the letters keep their natural width",
+            );
+        }
+    }
+    for note in notes {
+        report.push(Severity::Degraded, "sketch", format!("sketch text: {note}"));
+    }
+    let mut source = json!({
+        "type": "text",
+        "text": text,
+        "at": at,
+        "height": height,
+        "angle": angle,
+    });
+    if let Some(font) = geometry
+        .get("font_family")
+        .and_then(Value::as_str)
+        .filter(|font| !font.trim().is_empty())
+    {
+        if let Some(fields) = source.as_object_mut() {
+            fields.insert("font".to_owned(), json!(font));
+        }
+    }
+    if !style.is_empty() {
+        if let Some(fields) = source.as_object_mut() {
+            fields.insert("style".to_owned(), Value::Object(style));
+        }
+    }
+    Ok(Some(json!({"kind": "text", "source": source})))
 }
 
 /// A single rational quadratic Bézier has the same locus after normalizing its
@@ -1327,6 +1626,10 @@ struct Spline {
 /// A CADIR spline as one uniform control spline or exact Bézier pieces. Periodic
 /// curves are clamped first; nonuniform knots are inserted to full degree multiplicity.
 fn spline(curve: Option<&Value>) -> Result<Spline, String> {
+    spline_parts(curve, false)
+}
+
+fn spline_parts(curve: Option<&Value>, bezier: bool) -> Result<Spline, String> {
     let curve = curve.ok_or("its spline is malformed")?;
     let periodic = curve.get("periodic").and_then(Value::as_bool) == Some(true);
     let poles = curve.get("poles").ok_or("its spline is malformed")?;
@@ -1418,7 +1721,7 @@ fn spline(curve: Option<&Value>) -> Result<Spline, String> {
     if knots.iter().any(|k| !k.is_finite()) || knots.windows(2).any(|w| w.first() > w.get(1)) {
         return Err("its spline knots are not finite and nondecreasing".to_owned());
     }
-    if clamped && even {
+    if clamped && even && !bezier {
         return Ok(Spline {
             degree,
             pieces: vec![points],
@@ -1473,6 +1776,70 @@ fn spline(curve: Option<&Value>) -> Result<Spline, String> {
         pieces,
         smooth,
     })
+}
+
+/// Nesting-only polyline. Each Bézier span lies in its control hull; the
+/// maximum pole distance to its chord bounds the entire span's chord error.
+/// Subdivision preserves the curve and makes this bound tighter.
+pub(super) fn spline_boundary(curve: Option<&Value>) -> Option<(Vec<P2>, f64)> {
+    let converted = spline_parts(curve, true).ok()?;
+    let mut pending: Vec<_> = converted.pieces.into_iter().rev().map(|p| (p, 0)).collect();
+    let mut out = Vec::new();
+    let mut error = 0.0_f64;
+    while let Some((poles, depth)) = pending.pop() {
+        let a = *poles.first()?;
+        let b = *poles.last()?;
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let length2 = dx * dx + dy * dy;
+        let bound = poles
+            .iter()
+            .map(|p| {
+                let t = if length2 > 0.0 {
+                    (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / length2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                distance(*p, [a[0] + t * dx, a[1] + t * dy])
+            })
+            .fold(0.0_f64, f64::max);
+        if !bound.is_finite() {
+            return None;
+        }
+        if bound <= 1e-4 {
+            if out.is_empty() {
+                out.push(a);
+            }
+            out.push(b);
+            error = error.max(bound);
+            if out.len() > 2048 {
+                return None;
+            }
+        } else {
+            if depth >= 20 || pending.len() > 2048 {
+                return None;
+            }
+            let mut row = poles;
+            let mut left = vec![a];
+            let mut right = vec![b];
+            while row.len() > 1 {
+                row = row
+                    .windows(2)
+                    .map(|w| {
+                        let a = w.first()?;
+                        let b = w.get(1)?;
+                        Some([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0])
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                left.push(*row.first()?);
+                right.push(*row.last()?);
+            }
+            right.reverse();
+            pending.push((right, depth + 1));
+            pending.push((left, depth + 1));
+        }
+    }
+    Some((out, error + 2.0 * COINCIDENT))
 }
 
 /// Restrict the full CADIR knot vector to [U[p], U[pole_count]]. Repeating each
@@ -1629,6 +1996,50 @@ mod tests {
     }
 
     #[test]
+    fn refuses_extreme_and_non_finite_plane_origins() {
+        for value in [1e80, -1e80, f64::NAN, f64::INFINITY] {
+            assert!(plane(&frame([value, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])).is_err());
+        }
+    }
+
+    #[test]
+    fn nesting_spline_boundary_bounds_the_exact_quadratic() {
+        let curve = json!({"degree":2,"knots":[0,0,0,1,1,1],
+            "poles":{"kind":"non_rational","points":[
+                {"u":0,"v":0},{"u":2,"v":8},{"u":4,"v":0}]}});
+        let (ring, error) = spline_boundary(Some(&curve)).unwrap();
+        assert!(error > 0.0 && error < 0.00011);
+        assert_eq!(ring.first(), Some(&[0.0, 0.0]));
+        assert_eq!(ring.last(), Some(&[4.0, 0.0]));
+        for i in 0..=1000 {
+            let t = f64::from(i) / 1000.0;
+            let p = [4.0 * t, 16.0 * t * (1.0 - t)];
+            let distance_to_boundary = ring
+                .windows(2)
+                .map(|w| {
+                    let a = w[0];
+                    let b = w[1];
+                    let dx = b[0] - a[0];
+                    let dy = b[1] - a[1];
+                    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy))
+                        .clamp(0.0, 1.0);
+                    distance(p, [a[0] + t * dx, a[1] + t * dy])
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(distance_to_boundary <= error);
+        }
+    }
+
+    #[test]
+    fn ray_samples_keep_the_native_frame_and_origin() {
+        let sketch = frame([2.0, 3.0, 7.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+        assert_eq!(
+            source_points(&sketch, &[[4.0, 5.0], [0.0, 0.0]]),
+            Some(vec![[-3.0, 7.0, 7.0], [2.0, 3.0, 7.0]])
+        );
+    }
+
+    #[test]
     fn principal_frames_become_origin_planes() {
         let o = [0.0; 3];
         let cases = [
@@ -1675,6 +2086,55 @@ mod tests {
 
     fn point(key: &str, at: P2) -> Value {
         json!({"id": key, "construction": false, "geometry": {"kind": "point", "position": {"u": at[0], "v": at[1]}}})
+    }
+
+    #[test]
+    fn duplicate_curve_identity_is_refused_before_emitting_another_curve() {
+        let mut builder = Builder::default();
+        let mut report = Report::default();
+        let mut first = line([0.0, 0.0], [4.0, 0.0]);
+        first["id"] = json!("projected-edge");
+        builder.entity(&first, &mut report).unwrap();
+        let mut second = line([4.0, 0.0], [4.0, 3.0]);
+        second["id"] = json!("projected-edge");
+        let why = builder.entity(&second, &mut report).unwrap_err();
+        assert!(why.contains("projected-edge"));
+        assert_eq!(builder.curves.len(), 1);
+    }
+
+    #[test]
+    fn arcs_that_endpoint_output_cannot_preserve_are_refused() {
+        for (radius, sweep) in [
+            (0.0, 1.0),
+            (-2.0, 1.0),
+            (2.0, 0.0),
+            (2.0, std::f64::consts::TAU),
+            (2.0, -7.0),
+        ] {
+            let mut builder = Builder::default();
+            let arc = entity(json!({"kind": "arc", "center": {"u": 0.0, "v": 0.0},
+                "radius": radius, "start_angle": 0.0, "end_angle": sweep}));
+            assert!(builder.entity(&arc, &mut Report::default()).is_err());
+            assert!(builder.curves.is_empty());
+        }
+        for sweep in [1.0, -1.0] {
+            let mut builder = Builder::default();
+            let arc = entity(json!({"kind": "arc", "center": {"u": 0.0, "v": 0.0},
+                "radius": 2.0, "start_angle": 0.0, "end_angle": sweep}));
+            builder.entity(&arc, &mut Report::default()).unwrap();
+            assert_eq!(builder.curves.len(), 1);
+        }
+    }
+
+    #[test]
+    fn nonpositive_circles_are_refused() {
+        for radius in [0.0, -1.0] {
+            let mut builder = Builder::default();
+            let circle =
+                entity(json!({"kind": "circle", "center": {"u": 0.0, "v": 0.0}, "radius": radius}));
+            assert!(builder.entity(&circle, &mut Report::default()).is_err());
+            assert!(builder.curves.is_empty());
+        }
     }
 
     #[test]
@@ -1746,6 +2206,29 @@ mod tests {
                 json!({"id": "l4", "type": "line", "a": 4, "b": 1, "construction": false}),
             ]
         );
+    }
+
+    #[test]
+    fn an_arc_end_just_short_of_its_line_shares_the_lines_point() {
+        for (gap, shared) in [(7e-5, true), (1e-3, false)] {
+            let mut builder = Builder::default();
+            for row in [
+                json!({"kind": "line", "start": {"u": 30.0, "v": 0.0},
+                    "end": {"u": 10.0 + gap, "v": 0.0}}),
+                json!({"kind": "arc", "center": {"u": 0.0, "v": 0.0},
+                    "radius": 10.0, "start_angle": 0.0, "end_angle": 1.0}),
+            ] {
+                builder
+                    .entity(&entity(row), &mut Report::default())
+                    .unwrap();
+            }
+            let line = builder.curves.first().unwrap();
+            let arc = builder.curves.last().unwrap();
+            assert_eq!(line["b"] == arc["a"], shared, "gap {gap}");
+            // The arc keeps its exact end; the line moves to it.
+            let end = arc["a"].as_u64().unwrap() as usize;
+            assert_eq!(builder.positions[end], [10.0, 0.0]);
+        }
     }
 
     #[test]
@@ -2133,6 +2616,54 @@ mod tests {
     }
 
     #[test]
+    fn retained_construction_and_reference_curves_are_not_losses() {
+        for construction in [false, true] {
+            let mut builder = Builder::default();
+            let mut report = Report::default();
+            let reference = json!({"id": "axis", "construction": construction,
+                "geometry": {"kind": "reference_line", "origin": {"u": 0.0, "v": 5.0},
+                    "direction": {"u": 1.0, "v": 0.0}}});
+            builder.entity(&reference, &mut report).unwrap();
+            let Shape::Curve(curve) = builder.shapes.get("axis").unwrap() else {
+                panic!("reference line must retain a curve carrier");
+            };
+            assert_eq!(builder.curves[curve.index]["construction"], true);
+            assert_eq!(builder.curves[curve.index]["infinite"], true);
+            assert!(report.losses().is_empty());
+        }
+        let mut builder = Builder::default();
+        let mut report = Report::default();
+        let mut retained = line([0.0, 0.0], [4.0, 0.0]);
+        retained["id"] = json!("construction-edge");
+        retained["construction"] = json!(true);
+        builder.entity(&retained, &mut report).unwrap();
+        let Shape::Curve(curve) = builder.shapes.get("construction-edge").unwrap() else {
+            panic!("construction line must retain a curve carrier");
+        };
+        assert_eq!(builder.curves[curve.index]["construction"], true);
+        assert!(report.losses().is_empty());
+    }
+
+    #[test]
+    fn unresolved_curves_still_refuse_profiles_and_report_dropped_construction() {
+        for kind in ["external_reference", "native"] {
+            let mut builder = Builder::default();
+            let mut report = Report::default();
+            let mut unresolved = json!({"id": "missing-edge", "construction": false,
+                "geometry": {"kind": kind}});
+            assert!(builder.entity(&unresolved, &mut report).is_err());
+            assert!(builder.curves.is_empty());
+            assert!(!builder.shapes.contains_key("missing-edge"));
+            unresolved["construction"] = json!(true);
+            builder.entity(&unresolved, &mut report).unwrap();
+            assert!(builder.curves.is_empty());
+            assert!(!builder.shapes.contains_key("missing-edge"));
+            assert_eq!(report.losses().len(), 1);
+            assert!(report.losses()[0].detail.contains("not carried"));
+        }
+    }
+
+    #[test]
     fn unsupported_curves_drop_only_as_construction() {
         let ellipse = json!({"kind": "hyperbola", "center": {"u": 0.0, "v": 0.0},
             "major_angle": 0.0, "major_radius": 2.0, "minor_radius": 1.0});
@@ -2148,6 +2679,83 @@ mod tests {
         );
     }
 
+    fn text(extra: Value) -> Value {
+        let mut geometry = json!({"kind": "text", "text": "Hi", "font_family": "Arial",
+            "font_weight": 400, "height": 5.0,
+            "placement": {"anchor": {"u": 1.0, "v": 2.0}, "rotation": 0.5}});
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            geometry[key] = value.clone();
+        }
+        entity(geometry)
+    }
+
+    #[test]
+    fn sketch_text_becomes_a_text_link_with_its_stated_fields() {
+        let mut report = Report::default();
+        let mut builder = Builder::default();
+        builder
+            .entity(
+                &text(json!({"font_weight": 750,
+                    "horizontal_alignment": {"kind": "center"},
+                    "vertical_alignment": {"kind": "middle"}})),
+                &mut report,
+            )
+            .unwrap();
+        assert_eq!(
+            builder.links,
+            vec![json!({"id": "j1", "kind": "text", "source": {
+                "type": "text", "text": "Hi", "at": [1.0, 2.0], "height": 5.0, "angle": 0.5,
+                "font": "Arial",
+                "style": {"bold": true, "align": "center", "vertical_align": "middle"}}})]
+        );
+        assert!(builder.curves.is_empty());
+        assert!(report.losses().is_empty());
+    }
+
+    #[test]
+    fn sketch_text_width_scaling_and_medium_weight_are_noted_not_refused() {
+        let mut report = Report::default();
+        let mut builder = Builder::default();
+        builder
+            .entity(
+                &text(json!({"width_factor": 0.8, "font_weight": 500,
+                    "vertical_alignment": {"kind": "top"}})),
+                &mut report,
+            )
+            .unwrap();
+        assert_eq!(builder.links.len(), 1);
+        let notes: Vec<&str> = report.losses().iter().map(|l| l.detail.as_str()).collect();
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("width scaling")));
+        assert!(notes.iter().any(|n| n.contains("medium weight")));
+        assert!(notes.iter().any(|n| n.contains("top or bottom anchoring")));
+        assert!(report
+            .losses()
+            .iter()
+            .all(|loss| loss.severity == Severity::Degraded));
+        // A width factor of one states nothing the target cannot.
+        let mut quiet = Report::default();
+        Builder::default()
+            .entity(&text(json!({"width_factor": 1.0})), &mut quiet)
+            .unwrap();
+        assert!(quiet.losses().is_empty());
+    }
+
+    #[test]
+    fn sketch_text_without_a_placement_is_left_out_with_a_note() {
+        let mut geometry = text(json!({}));
+        geometry["geometry"]
+            .as_object_mut()
+            .unwrap()
+            .remove("placement");
+        let mut report = Report::default();
+        let mut builder = Builder::default();
+        builder.entity(&geometry, &mut report).unwrap();
+        assert!(builder.links.is_empty());
+        assert_eq!(report.losses().len(), 1);
+        assert!(report.losses()[0].detail.contains("no stored placement"));
+    }
+
     /// The sketch of cadmpeg's synthetic `design_sketch_constraints.f3d`, compared with a
     /// golden copy. Set `UPDATE_GOLDEN=1` to rewrite it after an intended change.
     #[test]
@@ -2159,7 +2767,7 @@ mod tests {
             &mut Report::default(),
         )
         .unwrap();
-        let wire = serde_json::to_value(&model.ir.model).unwrap();
+        let wire = dutchman_core::ir_wire::to_value(&model.ir).unwrap()["model"].clone();
         let mut ctx = Context::testing(&wire);
         ctx.params = super::super::params::map(&model, &mut Report::default()).1;
         let feature = ctx.arena("features").first().unwrap();
@@ -2177,5 +2785,25 @@ mod tests {
             std::fs::write(&golden, &pretty).unwrap();
         }
         assert_eq!(pretty, std::fs::read_to_string(&golden).unwrap());
+    }
+    #[test]
+    fn long_elliptical_arcs_keep_every_exact_piece_for_profile_selection() {
+        let mut builder = Builder::default();
+        let mut arc = entity(json!({"kind":"ellipse","center":{"u":0.0,"v":0.0},
+            "major_angle":0.0,"major_radius":6.0,"minor_radius":2.0,"bounds":[0.0,4.0]}));
+        arc["id"] = json!("oval-arc");
+        builder.entity(&arc, &mut Report::default()).unwrap();
+        let Shape::Curve(curve) = builder.shapes.get("oval-arc").unwrap() else {
+            return;
+        };
+        assert_eq!(curve.kind, "compound_conic");
+        assert_eq!(curve.ids().len(), 4);
+        assert_eq!(curve.pieces.len(), 4);
+        assert_eq!(curve.start, curve.pieces.first().unwrap().start);
+        assert_eq!(curve.end, curve.pieces.last().unwrap().end);
+        assert!(curve
+            .ids()
+            .iter()
+            .all(|id| builder.curves.iter().any(|c| c["id"] == *id)));
     }
 }

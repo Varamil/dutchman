@@ -3,7 +3,7 @@
 use super::*;
 use std::io::{BufRead, Read, Write};
 use std::net::TcpListener;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 const HELPER: &str = "share_scratch::tests::share_scratch_subprocess";
@@ -15,7 +15,7 @@ fn share_scratch_subprocess() {
     let Ok(scenario) = std::env::var(SCENARIO) else {
         return;
     };
-    crate::quiet_when_stdout_closes();
+    crate::cli::quiet_when_stdout_closes();
     let scratch = Scratch::new().unwrap();
     let folder = tempfile::Builder::new()
         .prefix("dutchman-share-")
@@ -89,18 +89,7 @@ fn check(scenario: &str) {
     let (release, blocked) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut socket = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline);
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("Mock accept failed: {error}"),
-            }
-        };
-        // macOS/BSD: an accepted socket inherits the listener's non-blocking mode.
-        socket.set_nonblocking(false).unwrap();
+        let mut socket = crate::test_support::accept_blocking(&listener, deadline).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -118,7 +107,7 @@ fn check(scenario: &str) {
         let _ = blocked.recv_timeout(Duration::from_secs(10));
         let _ = socket.write_all(b"xxxx");
     });
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let mut child = dutchman_core::background_command(std::env::current_exe().unwrap())
         .args(["--exact", HELPER, "--nocapture"])
         .env(SCENARIO, scenario)
         .env("DUTCHMAN_TEST_SHARE_MOCK", address)
@@ -162,7 +151,7 @@ fn check(scenario: &str) {
     };
     if scenario == "interrupt" {
         #[cfg(unix)]
-        assert!(Command::new("kill")
+        assert!(dutchman_core::background_command("kill")
             .args(["-INT", &child.id().to_string()])
             .status()
             .unwrap()

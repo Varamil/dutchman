@@ -1,21 +1,7 @@
 name: Release
 
-# Cuts a draft release from a tag `vX.Y.Z`. Nothing is built here: the release was already built
-# once, as its final release candidate (`vX.Y.Z-rc.N` on the same commit, release-build.yml).
-# This finds the successful candidate run for the tagged commit, downloads its release files,
-# checks every SHA-256, the exact file set and that the programs report the version, and creates
-# the draft release from them. That takes about five minutes.
-#
-# If no successful candidate run exists for the exact commit, this fails and says so: tag a
-# candidate on that commit, wait for it to pass, then run this again by hand
-# (gh workflow run release.yml -f tag=vX.Y.Z). It never builds anything itself.
-#
-# A tag named v0.0.0-dryrun<anything> is a dry run: it accepts a v0.0.0-rc.dryrun<anything>
-# candidate run for its commit, does everything except create the release, checks the version
-# against Cargo.toml instead of the tag, and logs the elapsed time from the start of the run.
-# Delete the tags afterwards (git push origin :refs/tags/<name>).
-#
-# The container image is published only when the draft is published (release-image.yml).
+# Promote a successful candidate build from the exact release commit, without compiling.
+# Dry-run tags exercise download and verification without publishing.
 
 on:
   push:
@@ -38,6 +24,8 @@ concurrency:
 jobs:
   find:
     runs-on: ubuntu-latest
+    # require-green-ci.py waits up to 360 minutes for CI on the commit; this is that wait plus slack.
+    timeout-minutes: 370
     permissions:
       contents: read
       actions: read
@@ -54,6 +42,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      # The release's own scripts come from the commit this workflow runs from (main, when the
+      # release is dispatched there), so a fix to them applies to a candidate tagged before it.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tools
+          sparse-checkout: scripts
       - id: version
         run: |
           set -euo pipefail
@@ -76,7 +71,7 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Require full CI on the release commit
-        run: python3 scripts/require-green-ci.py "$REPO" "$(git rev-parse HEAD)" "$TAG"
+        run: python3 .release-tools/scripts/require-green-ci.py "$REPO" "$(git rev-parse HEAD)" "$TAG"
       - id: find
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -84,10 +79,13 @@ jobs:
           DRY: ${{ steps.version.outputs.dry }}
         run: |
           set -uo pipefail
-          # The candidate tags whose run may be used: vX.Y.Z-rc.N for this version.
-          prefix="v$VERSION-rc."
-          [[ "$DRY" == true ]] && prefix="v0.0.0-rc.dryrun"
-          if id=$(scripts/find-release-run.sh "$SHA" "$VERSION" "$prefix"); then
+          prefix="v0.0.0-rc.dryrun"
+          # A dry run creates nothing, so it may also reuse the real candidate's builds of the
+          # same commit, proving the release path without another full candidate build.
+          if [[ "$DRY" != true ]] || ! .release-tools/scripts/find-release-run.sh "$SHA" "$VERSION" "$prefix" >/dev/null 2>&1; then
+            prefix="v$VERSION-rc."
+          fi
+          if id=$(.release-tools/scripts/find-release-run.sh "$SHA" "$VERSION" "$prefix"); then
             echo "run_id=$id" >> "$GITHUB_OUTPUT"
             echo "Reusing the release files of candidate run $id: https://github.com/$GITHUB_REPOSITORY/actions/runs/$id"
             exit 0
@@ -99,6 +97,8 @@ jobs:
   draft-release:
     needs: find
     runs-on: ubuntu-latest
+    # Downloads, checks and uploads about 40 files; nothing is compiled.
+    timeout-minutes: 45
     permissions:
       contents: write
       actions: read
@@ -121,6 +121,14 @@ jobs:
           run-id: ${{ needs.find.outputs.run_id }}
           github-token: ${{ github.token }}
           repository: ${{ github.repository }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: dutchman-plugin
+          path: artifacts/plugin
+          run-id: ${{ needs.find.outputs.run_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+      # Promotion retains the module pinned in the candidate's packaging/electronics.lock.
       - name: Flatten artifacts and check checksums and version
         shell: bash
         run: |
@@ -164,7 +172,9 @@ jobs:
             "dutchman-$VERSION-x86_64-apple-darwin.tar.gz"
             "dutchman-$VERSION-macos-universal.tar.gz"
             "dutchman-$VERSION-macos-universal.dmg"
+            "dutchman-plugin-$VERSION-solidcraft-0.52-0.54.zip"
             "dutchman-plugin-$VERSION.zip"
+            "dutchman-$VERSION.zip"
           )
           for file in "${expected[@]}"; do
             [[ -f "$file" ]] || { echo "Missing release file for $VERSION: $file" >&2; exit 1; }
@@ -183,7 +193,13 @@ jobs:
           tar xzf "dutchman-$VERSION-x86_64-unknown-linux-gnu.tar.gz" -C ../check
           reported=$("../check/dutchman-$VERSION-x86_64-unknown-linux-gnu/dutchman" --version)
           echo "dutchman --version: $reported"
-          grep -qF -- "$VERSION" <<<"$reported" || { echo "dutchman reports a different version than $VERSION." >&2; exit 1; }
+          # Reject legacy candidates that embedded a prerelease version.
+          if [[ "$reported" != "dutchman $VERSION" ]]; then
+            echo "dutchman reports \"$reported\", not \"dutchman $VERSION\"." >&2
+            exit 1
+          fi
+          # Regenerate the published checksum files after verification.
+          for file in "${expected[@]}"; do sha256sum "$file" > "$file.sha256"; done
           # Version-less copies, so the README's releases/latest/download links always name the
           # latest published release (dutchman-<version>-<target> -> dutchman-<target>).
           for file in dutchman-"$VERSION"-*; do
@@ -195,6 +211,18 @@ jobs:
           # The SolidCraft plugin: dutchman-plugin-<version>.zip -> dutchman-plugin.zip.
           cp "dutchman-plugin-$VERSION.zip" dutchman-plugin.zip
           sha256sum dutchman-plugin.zip > dutchman-plugin.zip.sha256
+          # SolidCraft installs a ZIP with plugin.json at its root. The plugin ZIPs must have it, and
+          # no app ZIP may, so neither can be mistaken for the other.
+          for file in dutchman-plugin.zip "dutchman-plugin-$VERSION.zip" "dutchman-$VERSION.zip"; do
+            unzip -p "$file" plugin.json | python3 -c 'import json,sys; m=json.load(sys.stdin); assert m["id"] == "dutchman", m.get("id"); assert m.get("updates", {}).get("github") == "dutchman-cad/dutchman", "Missing updates.github"' \
+              || { echo "$file needs a root plugin.json with id dutchman and updates.github dutchman-cad/dutchman." >&2; exit 1; }
+          done
+          for file in dutchman-*windows-msvc.zip; do
+            if unzip -l "$file" plugin.json >/dev/null 2>&1; then
+              echo "$file is the app but has a plugin.json at its root." >&2
+              exit 1
+            fi
+          done
           ls -l
       - name: Create the draft release
         shell: bash
@@ -214,8 +242,21 @@ jobs:
             exit 1
           fi
           python3 scripts/release-notes.py "$VERSION" > notes.md
-          files=(dist/*)
-          gh release create "$tag" --draft --verify-tag --title "Dutchman $VERSION" -F notes.md "${files[@]}"
+          # The plugin ZIP goes up first, alone: GitHub lists assets in upload order, and plugin
+          # catalogs that take a release's first .zip then find the plugin, not the app.
+          gh release create "$tag" --draft --verify-tag --title "Dutchman $VERSION" -F notes.md \
+            dist/dutchman-plugin.zip dist/dutchman-plugin.zip.sha256
+          files=()
+          for file in dist/*; do
+            [[ "$file" == dist/dutchman-plugin.zip || "$file" == dist/dutchman-plugin.zip.sha256 ]] || files+=("$file")
+          done
+          gh release upload "$tag" "${files[@]}"
+          # A draft is not served by releases/tags/<tag>; list the releases to find it.
+          first=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$tag\") | [.assets | sort_by(.id)[] | select(.name | endswith(\".zip\"))][0].name")
+          if [[ "$first" != dutchman-plugin.zip ]]; then
+            echo "The release's first .zip is $first, not dutchman-plugin.zip." >&2
+            exit 1
+          fi
           echo "Draft release for $tag created $(since) after the run started." | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The pacman package, built from the draft release's own Linux x86_64 archive (nothing is
@@ -227,6 +268,7 @@ jobs:
     if: needs.find.outputs.dry != 'true'
     runs-on: ubuntu-latest
     container: archlinux:latest
+    timeout-minutes: 30
     permissions:
       contents: write
     env:
@@ -235,7 +277,7 @@ jobs:
       TAG: ${{ needs.find.outputs.tag }}
     steps:
       - name: Install the build tools
-        run: pacman -Syu --noconfirm --needed base-devel git github-cli
+        run: pacman -Syu --noconfirm --needed base-devel git github-cli python
       - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ needs.find.outputs.tag }}
@@ -248,7 +290,7 @@ jobs:
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D /tmp/release \
             -p "dutchman-$VERSION-*-unknown-linux-gnu.tar.gz*"
           packaging/arch/update.sh "$VERSION" /tmp/release
-          cp packaging/arch/PKGBUILD packaging/arch/dutchman.desktop packaging/arch/dutchman.svg /tmp/pkg/
+          cp packaging/arch/PKGBUILD packaging/arch/dutchman.desktop packaging/arch/dutchman.svg packaging/arch/dutchman-sync.svg /tmp/pkg/
           # makepkg uses the archive beside the PKGBUILD instead of downloading it.
           cp "/tmp/release/dutchman-$VERSION-x86_64-unknown-linux-gnu.tar.gz" /tmp/pkg/
           useradd --create-home builder

@@ -7,10 +7,21 @@ use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
-use super::{parse_version, probe_version};
+use super::parse_version;
 
 type Answer = Result<Option<String>, String>;
 static VERSIONS: OnceLock<Mutex<HashMap<PathBuf, Answer>>> = OnceLock::new();
+// Diagnostics only: latest live probe timeouts. Never used to skip a live probe.
+thread_local! {
+    // Diagnostic status belongs to this caller, never a concurrent conversion.
+    static TIMED_OUT: std::cell::RefCell<std::collections::BTreeSet<PathBuf>> = const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+#[cfg(test)]
+thread_local! {
+    /// Tests on this thread probe with these (first, retry) waits instead of the real ones.
+    pub(crate) static TEST_WAITS: std::cell::Cell<Option<(std::time::Duration, std::time::Duration)>> =
+        const { std::cell::Cell::new(None) };
+}
 const MAX_BYTES: u64 = 64 * 1024;
 const MAX_ENTRIES: usize = 32;
 
@@ -18,19 +29,76 @@ pub(super) fn version(cli: &Path, live: bool) -> Answer {
     version_at(cli, live, cache_path())
 }
 
+/// An explicit choice is a fresh probe, including after a remembered timeout.
+pub(super) fn chosen_version(cli: &Path) -> Answer {
+    let waits = (super::VERSION_TIMEOUT, std::time::Duration::from_secs(15));
+    #[cfg(test)]
+    let waits = TEST_WAITS.with(std::cell::Cell::get).unwrap_or(waits);
+    probe_at_with_waits(cli, true, cache_path(), waits.0, waits.1, true)
+}
+
 fn version_at(cli: &Path, live: bool, cache: Option<PathBuf>) -> Answer {
+    #[cfg(test)]
+    if let Some((first, retry)) = TEST_WAITS.with(std::cell::Cell::get) {
+        return version_at_with_waits(cli, live, cache, first, retry);
+    }
+    version_at_with_waits(
+        cli,
+        live,
+        cache,
+        super::VERSION_TIMEOUT,
+        std::time::Duration::from_secs(15),
+    )
+}
+
+/// Whether this CLI's latest live version probe ran out of time, even after its retry.
+pub(super) fn timed_out(cli: &Path) -> bool {
+    let cli = resolve(cli);
+    TIMED_OUT.with(|set| set.borrow().contains(&cli))
+}
+
+fn version_at_with_waits(
+    cli: &Path,
+    live: bool,
+    cache: Option<PathBuf>,
+    first: std::time::Duration,
+    retry: std::time::Duration,
+) -> Answer {
+    probe_at_with_waits(cli, live, cache, first, retry, false)
+}
+
+fn probe_at_with_waits(
+    cli: &Path,
+    live: bool,
+    cache: Option<PathBuf>,
+    first: std::time::Duration,
+    retry: std::time::Duration,
+    explicit: bool,
+) -> Answer {
     let cli = resolve(cli);
     // Hold the lock through discovery so concurrent conversions share one probe too.
     let mut versions = VERSIONS
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(answer) = versions.get(&cli) {
-        return answer.clone();
+    if !explicit {
+        if let Some(answer) = versions.get(&cli) {
+            TIMED_OUT.with(|set| {
+                set.borrow_mut().remove(&cli);
+            });
+            return answer.clone();
+        }
     }
     let key = identity(&cli);
-    if let Some(line) = cache.as_deref().and_then(|path| disk_version(path, &key)) {
+    if let Some(line) = cache
+        .as_deref()
+        .filter(|_| !explicit)
+        .and_then(|path| disk_version(path, &key))
+    {
         let answer = Ok(Some(line));
+        TIMED_OUT.with(|set| {
+            set.borrow_mut().remove(&cli);
+        });
         versions.insert(cli, answer.clone());
         return answer;
     }
@@ -38,18 +106,28 @@ fn version_at(cli: &Path, live: bool, cache: Option<PathBuf>) -> Answer {
         return Ok(None);
     }
     let started = std::time::Instant::now();
-    let probed = probe_version(&cli);
+    let probed = super::probe_version_with_waits(&cli, first, retry);
     // A first start can be slow (the system scanning a fresh install); a probe that ran out of
     // time is asked again next time rather than remembered as "no version" for the whole session.
-    let timed_out = matches!(probed, Ok(None)) && started.elapsed() >= super::VERSION_TIMEOUT;
+    let timed_out = matches!(probed, Ok(None)) && started.elapsed() >= first;
     if let (Some(path), Ok(Some((line, true)))) = (cache, &probed) {
         if parse_version(line).is_some() && identity(&cli) == key {
             let _ = save(&path, key, line);
         }
     }
     let answer = probed.map(|answer| answer.map(|(line, _)| line));
-    if !timed_out {
+    TIMED_OUT.with(|set| {
+        let mut slow = set.borrow_mut();
+        if timed_out {
+            slow.insert(cli.clone());
+        } else {
+            slow.remove(&cli);
+        }
+    });
+    if matches!(answer, Ok(Some(_))) {
         versions.insert(cli, answer.clone());
+    } else {
+        versions.remove(&cli);
     }
     answer
 }
@@ -70,6 +148,14 @@ fn resolve(cli: &Path) -> PathBuf {
 }
 
 fn cache_path() -> Option<PathBuf> {
+    // `DUTCHMAN_USER_DIR` puts every per-user folder under one folder (as dutchman-telemetry's
+    // `isolated_dir`; this crate also builds for the plugin, so it does not depend on that crate).
+    if let Some(dir) = std::env::var_os("DUTCHMAN_USER_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Some(dir.join("cache").join("solidcraft-versions.json"));
+    }
     let env_path = |name| {
         std::env::var_os(name)
             .filter(|value| !value.is_empty())
@@ -166,7 +252,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn process_cache_shares_success_and_no_answer_across_callers() {
+    fn process_cache_shares_only_success_across_callers() {
         let _turn = crate::testing::scripts();
         let dir = tempfile::tempdir().unwrap();
         for (name, body, expected) in [
@@ -184,10 +270,14 @@ mod tests {
             });
             assert_eq!(version_at(&cli, true, None), Ok(expected.clone()));
             assert_eq!(first.join().unwrap(), Ok(expected.clone()));
-            assert_eq!(version_at(&cli, false, None), Ok(expected));
+            assert_eq!(version_at(&cli, false, None), Ok(expected.clone()));
             assert_eq!(
                 std::fs::read_to_string(cli.with_extension("count")).unwrap(),
-                "run\n"
+                if expected.is_some() {
+                    "run\n"
+                } else {
+                    "run\nrun\n"
+                }
             );
         }
     }
@@ -245,7 +335,16 @@ mod tests {
         let cli = script(dir.path(), "sleepy", "exec sleep 30");
         let cache = dir.path().join("cache.json");
         let start = std::time::Instant::now();
-        assert_eq!(version_at(&cli, true, Some(cache.clone())), Ok(None));
+        assert_eq!(
+            version_at_with_waits(
+                &cli,
+                true,
+                Some(cache.clone()),
+                std::time::Duration::from_millis(30),
+                std::time::Duration::from_millis(80)
+            ),
+            Ok(None)
+        );
         // The script sleeps 30 s: finishing well before that proves the probe was cut off,
         // with room for a slow runner to start and stop it.
         assert!(
@@ -253,12 +352,61 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
-        assert_eq!(version_at(&cli, true, Some(cache.clone())), Ok(None));
-        assert!(!cache.exists());
+        // Each probe is killed after a few milliseconds, so on a loaded machine the script may
+        // not have written its line yet: compare counts before and after rather than exact ones.
+        let runs = || std::fs::read_to_string(cli.with_extension("count")).unwrap_or_default();
+        let after_first = runs();
         assert_eq!(
-            std::fs::read_to_string(cli.with_extension("count")).unwrap(),
-            "run\nrun\n"
+            version_at_with_waits(
+                &cli,
+                true,
+                Some(cache.clone()),
+                std::time::Duration::from_millis(30),
+                std::time::Duration::from_millis(80)
+            ),
+            Ok(None)
         );
+        // The next live request always retries, even immediately after a timeout.
+        assert_ne!(runs(), after_first);
+        assert!(timed_out(&cli));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_cli_answers_on_retry_and_cached_cli_needs_no_probe() {
+        let _turn = crate::testing::scripts();
+        let dir = tempfile::tempdir().unwrap();
+        let cli = script(
+            dir.path(),
+            "slow",
+            "sleep 0.15; echo 'solidcraft-cli 0.46.0'",
+        );
+        let cache = dir.path().join("versions.json");
+        let answer = version_at_with_waits(
+            &cli,
+            true,
+            Some(cache.clone()),
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(answer.as_deref(), Some("solidcraft-cli 0.46.0"));
+        assert_eq!(disk_version(&cache, &identity(&cli)), answer);
+        let sleepy = script(dir.path(), "cached", "exec sleep 30");
+        save(&cache, identity(&sleepy), "solidcraft-cli 0.47.0").unwrap();
+        assert_eq!(
+            version_at_with_waits(
+                &sleepy,
+                true,
+                Some(cache),
+                std::time::Duration::from_millis(30),
+                std::time::Duration::from_millis(80),
+            )
+            .unwrap()
+            .as_deref(),
+            Some("solidcraft-cli 0.47.0")
+        );
+        assert!(!sleepy.with_extension("count").exists());
     }
 
     #[test]

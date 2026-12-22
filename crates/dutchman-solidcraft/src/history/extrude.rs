@@ -9,6 +9,16 @@ use super::{name, Context};
 /// How close to the sketch normal (as a cosine) an explicit direction must be.
 const ALONG_NORMAL: f64 = 1.0 - 1e-9;
 
+/// A reduced body/face-set termination needs its own positive source-result replay.
+pub(super) const SHAPE_RESULT: &str = "_shape_result";
+
+/// A face on an imported base needs a result proof as well as an input-face proof.
+pub(super) const BASE_FACE_RESULT: &str = "_base_face_result";
+
+/// A work plane or point end after earlier geometry, until the start height turns it into a
+/// blind distance. Never written.
+const PLANE_END: &str = "_plane_end";
+
 /// Maps an extrude feature whose operation is `definition`.
 pub(crate) fn map(
     feature: &Value,
@@ -16,6 +26,23 @@ pub(crate) fn map(
     ctx: &mut Context,
     preceding: &[Value],
 ) -> Result<Value, String> {
+    let surface = definition.get("solid").and_then(Value::as_bool) == Some(false);
+    if surface && ctx.target_version < crate::SolidCraftVersion::V0_52_0 {
+        return Err("sheet extrudes require SolidCraft 0.52 or newer; choose a newer target to keep this feature editable".to_owned());
+    }
+    // Starting on the very face used as the profile is exactly the profile plane.
+    // Keep the boundary/outward-normal replay proof; no independent object pick is needed.
+    let mut normalized = definition.clone();
+    if ctx.target_version >= crate::SolidCraftVersion::V0_52_0 && coincident_face_start(definition)
+    {
+        if let Some(fields) = normalized.as_object_mut() {
+            fields.insert("start".to_owned(), json!({"kind":"profile_plane"}));
+        }
+    }
+    // A typed thin extrusion states its own profile, span, direction and Boolean; the
+    // model-history row of the same feature is not read for them.
+    let thin = super::thin::map(feature, ctx)?;
+    let definition = thin.as_ref().map_or(&normalized, |thin| &thin.definition);
     let reference = definition.get("profile").map(super::profile::planar);
     let face_profile = reference
         .and_then(|profile| profile.get("kind"))
@@ -41,12 +68,14 @@ pub(crate) fn map(
         .and_then(Value::as_str)
         == Some("spatial_sketch_profiles")
         && ctx.target_version >= crate::SolidCraftVersion::V0_44_0;
-    let (sketch_id, profiles) = if spatial_profile {
+    let (sketch_id, profiles) = if let Some(thin) = &thin {
+        (thin.sketch.clone(), json!({"type":"all"}))
+    } else if spatial_profile {
         super::spatial::profile::map(reference.ok_or("it has no profile")?, ctx)?
     } else if face_profile {
         // The sketch of the face's boundary runs along the face's outward normal; mapping
         // assumes that side and the replay corrects it, so nothing here may depend on the
-        // side beyond travelling along or against the profile normal.
+        // side beyond traveling along or against the profile normal.
         if !matches!(
             definition
                 .pointer("/direction/kind")
@@ -63,11 +92,18 @@ pub(crate) fn map(
                 .and_then(|profile| profile.get("value"))
                 .unwrap_or(&Value::Null),
             ctx,
+            None,
         )?
     } else {
-        profile(reference, ctx)?
+        profile(reference, ctx).map_err(|why| {
+            if surface {
+                format!("sheet extrude profile is not supported yet: {why}")
+            } else {
+                why
+            }
+        })?
     };
-    let profile_sketch = if face_profile {
+    let profile_sketch = if surface || face_profile || thin.is_some() {
         None
     } else {
         super::profile::whole_region_sketch(feature, &sketch_id, ctx, preceding)
@@ -75,9 +111,126 @@ pub(crate) fn map(
     let sketch = ctx
         .sketches
         .get(&sketch_id)
+        .cloned()
         .ok_or("its sketch is not an earlier mapped sketch")?;
     let sketch_feature = profile_sketch.unwrap_or(sketch.feature);
     let forward = forward(definition.get("direction"), sketch.normal)?;
+    if split_extent(definition, forward)
+        && crate::VersionGate::SplitTwoSidedExtrude.supported(ctx.target_version)
+    {
+        return map_split(feature, definition, ctx, preceding);
+    }
+    let mut reduced_definition = definition.clone();
+    let mut reduced = false;
+    let through_next = definition
+        .pointer("/extent/side/termination/kind")
+        .and_then(Value::as_str)
+        == Some("through_next");
+    if through_next {
+        if ctx.target_version < crate::SolidCraftVersion::V0_52_0 {
+            return Err("through-next extrudes require SolidCraft 0.52 or newer; choose a newer target to keep this feature editable".to_owned());
+        }
+        // A final body cannot identify the first face in the feature's input. Use only
+        // the uniquely owned historical input state, then run the same face and
+        // source-result proofs as a reduced to-shape sweep below.
+        let states = ctx.arena("feature_input_topologies");
+        if states.len() > 10_000 {
+            return Err("through-next input topology exceeds the resolution limit".to_owned());
+        }
+        let mut states = states
+            .iter()
+            .filter(|state| state.get("input_of") == feature.get("id"));
+        let state = states.next().ok_or("through-next extrude is not supported yet without stored input face geometry; cadmpeg must supply the feature's input topology")?;
+        if states.next().is_some() {
+            return Err("through-next extrude input topology is not uniquely resolved".to_owned());
+        }
+        let faces = state
+            .get("faces")
+            .and_then(Value::as_array)
+            .filter(|faces| faces.len() > 1 && faces.len() <= 64)
+            .ok_or(
+                "through-next extrude is not supported yet without an input set of 2 to 64 faces",
+            )?;
+        if let Some(termination) = reduced_definition.pointer_mut("/extent/side/termination") {
+            *termination = json!({"kind":"to_shape", "target":{"kind":"historical", "value":{
+                "state":state.get("id"), "faces":faces, "native":"through-next input faces"
+            }}});
+        }
+    }
+    let next_definition = reduced_definition.clone();
+    let definition = &next_definition;
+    if let Some(target) = definition
+        .pointer("/extent/side/termination/target")
+        .filter(|_| {
+            definition
+                .pointer("/extent/side/termination/kind")
+                .and_then(Value::as_str)
+                == Some("to_shape")
+        })
+    {
+        if target.get("kind").and_then(Value::as_str) == Some("historical")
+            && target
+                .pointer("/value/faces")
+                .and_then(Value::as_array)
+                .is_some_and(|faces| faces.len() > 1)
+        {
+            if face_profile
+                || number(definition.pointer("/extent/side/draft"))
+                    .is_some_and(|draft| draft != 0.0)
+                || thin.is_some()
+                || definition.pointer("/extent/kind").and_then(Value::as_str) != Some("one_sided")
+                || !matches!(
+                    definition.pointer("/start/kind").and_then(Value::as_str),
+                    None | Some("profile_plane" | "offset_profile_plane")
+                )
+            {
+                return Err(
+                    "a to-shape sweep from this profile or start is not supported yet".to_owned(),
+                );
+            }
+            let samples = if through_next {
+                super::profile::sweep_enclosure(reference, ctx).ok_or("through-next extrude is not supported yet without a finite enclosure of its stored primitive sketch curves")?
+            } else {
+                super::profile::sweep_samples(reference, ctx)
+                    .ok_or("a to-shape sweep needs resolved profile boundary samples")?
+            };
+            let offset = start_offset(definition.get("start"))?.unwrap_or(0.0);
+            let origins = samples
+                .into_iter()
+                .map(|mut point| {
+                    for (coordinate, normal) in point.iter_mut().zip(sketch.normal) {
+                        *coordinate += normal * offset;
+                    }
+                    point
+                })
+                .collect::<Vec<_>>();
+            let travel = if forward {
+                sketch.normal
+            } else {
+                sketch.normal.map(|v| -v)
+            };
+            let (one, proof) = super::face_profile::sweep_target(
+                feature,
+                target.get("value").unwrap_or(&Value::Null),
+                ctx,
+                &origins,
+                travel,
+                through_next,
+            )?;
+            if let Some(fields) = reduced_definition
+                .pointer_mut("/extent/side/termination")
+                .and_then(Value::as_object_mut)
+            {
+                fields.insert(
+                    "target".to_owned(),
+                    json!({"kind":"historical", "value":one}),
+                );
+            }
+            ctx.blends.push(proof.existing());
+            reduced = true;
+        }
+    }
+    let definition = &reduced_definition;
     let mut extent = extent(
         feature,
         definition.get("extent"),
@@ -87,6 +240,7 @@ pub(crate) fn map(
     )?;
     if face_profile
         && (extent.contains_key("to")
+            || extent.contains_key(PLANE_END)
             || extent.contains_key("from")
             || definition.pointer("/start/kind").and_then(Value::as_str) == Some("from_face"))
     {
@@ -94,23 +248,68 @@ pub(crate) fn map(
     }
     // The blind distance of the first side keeps the parameter that sets it, so editing the
     // parameter lengthens the extrude.
-    if !extent.contains_key("through_all") && !extent.contains_key("to") {
+    let same_side = same_side_span(definition.get("extent"), forward)?;
+    if same_side.is_none()
+        && !extent.contains_key("through_all")
+        && !extent.contains_key("to")
+        && !extent.contains_key(PLANE_END)
+    {
         let first = ["/extent/side", "/extent/first"]
             .iter()
             .find_map(|path| number(definition.pointer(path)?.pointer("/termination/length")));
-        if let Some(expression) =
-            first.and_then(|length| ctx.owned_parameter(feature, "AlongDistance", length))
-        {
-            if extent.get("direction").and_then(Value::as_str) != Some("symmetric") {
-                extent.insert("distance".to_owned(), json!(expression));
-            }
+        // A symmetric extent holds its total distance, so only a parameter the source states
+        // as the total (`TotalDistance`) drives it; a per-side distance would halve it.
+        let symmetric = extent.get("direction").and_then(Value::as_str) == Some("symmetric");
+        let kind = if symmetric {
+            "TotalDistance"
+        } else {
+            "AlongDistance"
+        };
+        let total_parameter = feature
+            .pointer("/source_properties/symmetric_distance_parameter")
+            .and_then(Value::as_str)
+            == Some("total");
+        if let Some(expression) = first.and_then(|length| {
+            ctx.bound_parameter(feature, "extent_distance_parameter", length)
+                .or_else(|| ctx.owned_parameter(feature, kind, length))
+                .or_else(|| {
+                    (symmetric && total_parameter)
+                        .then(|| ctx.owned_parameter(feature, "AlongDistance", length))
+                        .flatten()
+                })
+        }) {
+            extent.insert("distance".to_owned(), json!(expression));
         }
     }
-    let mut start_height = 0.0;
+    if let Some(expression) = thin
+        .as_ref()
+        .and_then(|thin| thin.distance_expression.as_ref())
+        .filter(|_| extent.contains_key("distance"))
+    {
+        extent.insert("distance".to_owned(), json!(expression));
+    }
+    let base = same_side.map_or(0.0, |(low, _)| low);
+    let mut start_height = base;
+    if same_side.is_some()
+        && definition.pointer("/start/kind").and_then(Value::as_str) == Some("from_face")
+    {
+        return Err(
+            "a two-sided extrude with both ends on one side of the sketch plane, starting from a face, is not mapped yet"
+                .to_owned(),
+        );
+    }
     if let Some(offset) = start_offset(definition.get("start"))? {
+        let offset = offset + base;
         start_height = offset;
         // Both offsets are measured along the profile normal, regardless of travel.
         extent.insert("start_offset".to_owned(), json!(mm(offset)));
+        // A typed start amount bound to a parameter keeps the parameter.
+        if let Some(expression) = thin
+            .as_ref()
+            .and_then(|thin| thin.start_expression.as_ref())
+        {
+            extent.insert("start_offset".to_owned(), json!(expression));
+        }
     }
     if definition.pointer("/start/kind").and_then(Value::as_str) == Some("from_plane") {
         // A start plane parallel to the sketch is a start offset along the sketch normal.
@@ -133,14 +332,20 @@ pub(crate) fn map(
             .zip(sketch.normal)
             .map(|((coordinate, origin), normal)| (coordinate - origin) * normal)
             .sum();
-        if offset.abs() > 1e-9 {
+        let offset = offset + base;
+        if offset.abs() > 1e-9 || same_side.is_some() {
             start_height = offset;
             extent.insert("start_offset".to_owned(), json!(mm(offset)));
         }
     }
+    let mut slanted_start = false;
     if definition.pointer("/start/kind").and_then(Value::as_str) == Some("from_face") {
         let start = definition.get("start").ok_or("its start is malformed")?;
-        let point = super::faces::pick(ctx, feature, start.get("face"), sketch.normal)?;
+        let slanted = crate::VersionGate::SlantedFaceExtent.supported(ctx.target_version);
+        let (point, tilted) =
+            super::faces::pick(ctx, feature, start.get("face"), sketch.normal, slanted)?;
+        // A slanted start has no single height: no flat-cap proof applies to its far end.
+        slanted_start = tilted;
         start_height = point
             .iter()
             .zip(sketch.origin)
@@ -153,6 +358,34 @@ pub(crate) fn map(
             start_height += offset;
             extent.insert("start_offset".to_owned(), json!(mm(offset)));
         }
+    }
+    if let Some(plane) = extent.remove(PLANE_END) {
+        // SolidCraft has no construction plane to end at, and a To Object point could
+        // become a pick of an existing face. The plane is parallel to the sketch, so the
+        // end is the same at a blind distance from the start.
+        if slanted_start {
+            return Err(
+                "a to-plane extrude ending at a work plane or point and starting from a slanted face is not supported yet"
+                    .to_owned(),
+            );
+        }
+        let origin = v3(Some(&plane)).ok_or("its terminating plane origin is malformed")?;
+        let height: f64 = origin
+            .iter()
+            .zip(sketch.origin)
+            .zip(sketch.normal)
+            .map(|((coordinate, origin), normal)| (coordinate - origin) * normal)
+            .sum();
+        let sign = if extent.get("direction").and_then(Value::as_str) == Some("negative") {
+            -1.0
+        } else {
+            1.0
+        };
+        let length = (height - start_height) * sign;
+        if !length.is_finite() || length <= 1e-9 {
+            return Err("its terminating plane is not along the selected extrude side".to_owned());
+        }
+        extent.insert("distance".to_owned(), json!(mm(length)));
     }
     if let Some(target) = extent.get("to") {
         // SolidCraft's To Object chooses a side from the point, whereas CADIR's
@@ -189,8 +422,11 @@ pub(crate) fn map(
                 .to_owned(),
         );
     }
-    if definition.get("solid").and_then(Value::as_bool) == Some(false) {
-        return Err("sheet extrudes are not mapped yet".to_owned());
+    if surface && (thin.is_some() || extent.contains_key("taper") || face_profile) {
+        return Err(
+            "sheet extrudes with thin walls, draft, or a body-face profile are not supported yet"
+                .to_owned(),
+        );
     }
     let operation = match operation(definition.get("op"))? {
         // A join before any feature built a body has nothing to join: it makes the first body,
@@ -201,12 +437,27 @@ pub(crate) fn map(
     if operation == "cut"
         && extent.get("through_all").and_then(Value::as_bool) == Some(true)
         && ctx.named_bodies.is_empty()
+        && (ctx.target_version < crate::SolidCraftVersion::V0_50_0
+            || ctx.generated_bodies.is_empty())
     {
-        return Err("its through-all cut has no earlier named body; resolve its body-producing feature first".to_owned());
+        // Keep the generated-body gate above independent of the newer exception:
+        // a sole unnamed seed has no captured result identity to bind. Stored result
+        // bodies that did not resolve to one generated body (for example two bodies
+        // from the seed) leave the target ambiguous, so the refusal stays.
+        if !(ctx.target_version >= crate::SolidCraftVersion::V0_52_0
+            && ctx.arena("feature_result_topologies").is_empty()
+            && sole_unnamed_seed(preceding))
+        {
+            return Err("its through-all cut has no earlier named body; resolve its body-producing feature first".to_owned());
+        }
     }
-    let end = end_of_sweep(definition, &extent, sketch, start_height, forward);
+    let end = end_of_sweep(definition, &extent, &sketch, start_height, forward)
+        .filter(|_| !slanted_start);
+    if surface && operation != "new_body" {
+        return Err("sheet extrude boolean operations are not supported yet".to_owned());
+    }
     let body_names = body_names(feature, ctx, operation);
-    if !face_profile {
+    if !surface && !face_profile && thin.is_none() {
         let proven = match (operation, end) {
             ("new_body", Some(end)) if ctx.sole_builder => {
                 match super::cap::check(reference, ctx, &end) {
@@ -227,17 +478,222 @@ pub(crate) fn map(
     let mut out = json!({
         "id": id,
         "name": name(feature).map(str::to_owned).unwrap_or_else(|| format!("Extrude{id}")),
-        "type": "extrude",
+        "type": if surface { "surface_extrude" } else { "extrude" },
         "suppressed": false,
         "sketch": sketch_feature,
         "profiles": profiles,
         "extent": extent,
         "operation": operation,
     });
+    if surface {
+        if let Some(fields) = out.as_object_mut() {
+            fields.remove("operation");
+        }
+    }
+    if surface
+        && (reference
+            .and_then(|r| r.get("kind"))
+            .and_then(Value::as_str)
+            == Some("sketch")
+            || super::profile::profile_count(ctx, &sketch_id) == 0)
+    {
+        if reference
+            .and_then(|r| r.get("kind"))
+            .and_then(Value::as_str)
+            != Some("sketch")
+        {
+            return Err("sheet extrudes of selected open curves are not supported yet; the decoded profile must identify the whole sketch".to_owned());
+        }
+        let curves: Vec<String> = ctx
+            .arena("sketch_entities")
+            .iter()
+            .filter(|row| row.get("sketch").and_then(Value::as_str) == Some(sketch_id.as_str()))
+            .filter(|row| row.get("construction").and_then(Value::as_bool) != Some(true))
+            .filter_map(|row| row.get("id").and_then(Value::as_str))
+            .filter_map(|id| sketch.curve(id))
+            .flat_map(|curve| curve.ids())
+            .collect();
+        if curves.is_empty() {
+            return Err("sheet extrude has no decoded drawable profile curves; reading its source curves is not supported yet".to_owned());
+        }
+        if let Some(fields) = out.as_object_mut() {
+            fields.remove("profiles");
+            fields.insert("curves".to_owned(), json!(curves));
+        }
+    }
+    if reduced {
+        if let Some(fields) = out.as_object_mut() {
+            fields.insert(SHAPE_RESULT.to_owned(), Value::Bool(true));
+        }
+    }
+    if face_profile
+        && preceding
+            .iter()
+            .any(|feature| feature.get("type").and_then(Value::as_str) == Some("import"))
+    {
+        if let Some(fields) = out.as_object_mut() {
+            fields.insert(BASE_FACE_RESULT.to_owned(), Value::Bool(true));
+        }
+    }
+    if let Some(thin) = thin {
+        if let Some(fields) = out.as_object_mut() {
+            fields.insert("thin".to_owned(), thin.thin);
+        }
+    }
     if let (Some(names), Some(fields)) = (body_names, out.as_object_mut()) {
         fields.insert("body_names".to_owned(), json!(names));
     }
     Ok(out)
+}
+
+/// Only split cases the single-feature writer previously refused. Keep all existing
+/// one-feature extents byte-for-byte unchanged.
+fn split_extent(definition: &Value, forward: bool) -> bool {
+    if definition.pointer("/extent/kind").and_then(Value::as_str) != Some("two_sided") {
+        return false;
+    }
+    let first = definition
+        .pointer("/extent/first/termination/kind")
+        .and_then(Value::as_str);
+    let second = definition
+        .pointer("/extent/second/termination/kind")
+        .and_then(Value::as_str);
+    (first != Some("blind") && second != Some("blind"))
+        || (if forward { second } else { first }) == Some("through_all")
+}
+
+/// A union of opposite sweeps distributes over join and cut, but not intersection:
+/// successive intersections would retain only their common sketch plane.
+fn map_split(
+    feature: &Value,
+    definition: &Value,
+    ctx: &mut Context,
+    preceding: &[Value],
+) -> Result<Value, String> {
+    let op = operation(definition.get("op"))?;
+    if op == "intersect" {
+        return Err("a two-sided non-blind intersection is not supported yet: successive intersections cannot retain the union of both sides".to_owned());
+    }
+    if definition.get("solid").and_then(Value::as_bool) == Some(false) {
+        return Err("a two-sided non-blind sheet extrude is not supported yet: its two sheets cannot be joined as a solid".to_owned());
+    }
+    let mut first = definition.clone();
+    let mut second = definition.clone();
+    let first_fields = first
+        .as_object_mut()
+        .ok_or("its extrude definition is malformed")?;
+    first_fields.insert(
+        "extent".to_owned(),
+        json!({"kind":"one_sided", "side":definition.pointer("/extent/first")}),
+    );
+    let second_fields = second
+        .as_object_mut()
+        .ok_or("its extrude definition is malformed")?;
+    second_fields.insert(
+        "extent".to_owned(),
+        json!({"kind":"one_sided", "side":definition.pointer("/extent/second")}),
+    );
+    // Resolve explicit vectors too, using the same normal as the ordinary mapper.
+    let direction = definition
+        .get("direction")
+        .cloned()
+        .unwrap_or(json!({"kind":"profile_normal"}));
+    let opposite = match direction.get("kind").and_then(Value::as_str) {
+        None | Some("profile_normal") => json!({"kind":"reversed_profile_normal"}),
+        Some("reversed_profile_normal") => json!({"kind":"profile_normal"}),
+        Some("explicit") => {
+            let vector = v3(direction.get("vector")).ok_or("its direction is malformed")?;
+            let [x, y, z] = vector.map(|v| -v);
+            json!({"kind":"explicit", "vector":{"x":x,"y":y,"z":z}})
+        }
+        _ => return Err("its extrude direction is not supported yet".to_owned()),
+    };
+    second_fields.insert("direction".to_owned(), opposite);
+    if definition.pointer("/start/kind").and_then(Value::as_str) == Some("from_face") {
+        if let Some(offset) = number(definition.pointer("/start/offset")) {
+            if let Some(value) = second.pointer_mut("/start/offset") {
+                *value = json!(-offset);
+            }
+        }
+    }
+    // SplitTwoSidedExtrude targets all have scoped body selection.
+    let earlier_bodies = ctx.builds;
+    let mut a = map(feature, &first, ctx, preceding)?;
+    if op == "new_body" && earlier_bodies && a.get("body_names").is_none() {
+        return Err("a two-sided non-blind new-body extrude cannot resolve its first side's body for the second side to join".to_owned());
+    }
+    if a.get("operation").and_then(Value::as_str) == Some("new_body") {
+        second
+            .as_object_mut()
+            .ok_or("its extrude definition is malformed")?
+            .insert("op".to_owned(), json!("join"));
+    }
+    let mut b = map(feature, &second, ctx, preceding)?;
+    if let Some(fields) = b.as_object_mut() {
+        for key in ["sketch", "profiles"] {
+            if let Some(value) = a.get(key) {
+                fields.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    if a.get("operation").and_then(Value::as_str) == Some("new_body") {
+        if let Some(names) = a.get("body_names") {
+            if let Some(fields) = b.as_object_mut() {
+                fields.insert("targets".to_owned(), names.clone());
+            }
+        }
+    }
+    if let Some(fields) = a.as_object_mut() {
+        let label = name(feature).unwrap_or("Extrude");
+        fields.insert("name".to_owned(), json!(format!("{label} (first side)")));
+    }
+    // The final feature keeps the source name and body identity. Face selections use
+    // geometric points on that body, so both halves remain available to later picks.
+    ctx.extra.push(a);
+    Ok(b)
+}
+
+/// With just one body producer and no intervening operation, Through All cuts that
+/// body's geometry regardless of whether the source supplied a persistent body name.
+fn sole_unnamed_seed(preceding: &[Value]) -> bool {
+    let mut producers = preceding
+        .iter()
+        .filter(|feature| feature.get("type").and_then(Value::as_str) != Some("sketch"));
+    let Some(seed) = producers.next() else {
+        return false;
+    };
+    producers.next().is_none()
+        && seed.get("type").and_then(Value::as_str) == Some("extrude")
+        && seed.get("operation").and_then(Value::as_str) == Some("new_body")
+}
+
+fn coincident_face_start(definition: &Value) -> bool {
+    if definition.pointer("/start/kind").and_then(Value::as_str) != Some("from_face")
+        || definition
+            .pointer("/start/offset")
+            .is_some_and(|offset| number(Some(offset)) != Some(0.0))
+    {
+        return false;
+    }
+    let profile = definition.get("profile").map(super::profile::planar);
+    let Some(profile) = profile
+        .filter(|profile| profile.get("kind").and_then(Value::as_str) == Some("historical_faces"))
+    else {
+        return false;
+    };
+    let Some(start) = definition
+        .pointer("/start/face")
+        .filter(|face| face.get("kind").and_then(Value::as_str) == Some("historical"))
+    else {
+        return false;
+    };
+    let same = |key: &str| {
+        profile
+            .get("value")
+            .and_then(|value| value.get(key))
+            .is_some_and(|value| Some(value) == start.get("value").and_then(|value| value.get(key)))
+    };
+    same("state") && same("faces")
 }
 
 /// Where a one-sided blind sweep of `definition` ends, for the cap proof. `None` for every
@@ -302,69 +758,168 @@ fn extent(
     feature: &Value,
     extent: Option<&Value>,
     forward: bool,
-    ctx: &Context,
+    ctx: &mut Context,
     normal: [f64; 3],
 ) -> Result<Map<String, Value>, String> {
     let extent = extent.ok_or("it has no extent")?;
     let way = if forward { "positive" } else { "negative" };
     let mut out = Map::new();
+    let travel = if forward { normal } else { normal.map(|v| -v) };
     match extent.get("kind").and_then(Value::as_str) {
         Some("one_sided") => {
-            let side = side(feature, extent.get("side"), ctx, normal)?;
+            let side = side(feature, extent.get("side"), ctx, normal, travel)?;
             out.insert("direction".to_owned(), json!(way));
             put(&mut out, side, "distance");
         }
         Some("symmetric") => {
-            let side = side(feature, extent.get("side"), ctx, normal)?;
-            if matches!(side, Side::ToObject(..)) {
+            let side = side(feature, extent.get("side"), ctx, normal, travel)?;
+            if matches!(side, Side::ToObject(..) | Side::ToPlane(_)) {
                 return Err("a symmetric extrude to an object is not supported yet".to_owned());
             }
             out.insert("direction".to_owned(), json!("symmetric"));
             out.insert("convention".to_owned(), json!("total_distance"));
             put(&mut out, side, "distance");
         }
+        Some("two_sided") if same_side_span(Some(extent), forward)?.is_some() => {
+            let (low, high) = same_side_span(Some(extent), forward)?.unwrap_or_default();
+            // Both ends lie on one side of the sketch plane, so there is no slab on the other
+            // side for `distance2` to describe (SolidCraft keeps it a positive length against
+            // the normal). The solid is the slab between the two ends: start it at the near
+            // end with a start offset along the normal, and sweep one way to the far end.
+            out.insert("direction".to_owned(), json!("positive"));
+            out.insert("start_offset".to_owned(), json!(mm(low)));
+            out.insert("distance".to_owned(), json!(mm(high - low)));
+        }
         Some("two_sided") => {
-            let first = side(feature, extent.get("first"), ctx, normal)?;
-            let second = side(feature, extent.get("second"), ctx, normal)?;
+            let first = side(feature, extent.get("first"), ctx, normal, travel)?;
+            let second = side(
+                feature,
+                extent.get("second"),
+                ctx,
+                normal,
+                travel.map(|v| -v),
+            )?;
             // SolidCraft stores distance2 against the normal, regardless of direction.
             let (positive, negative) = if forward {
                 (first, second)
             } else {
                 (second, first)
             };
-            let Side::Blind(negative) = negative else {
-                return Err(
-                    "a non-blind extrude end against the sketch normal on a two-sided extent \
-                     is not supported yet"
-                        .to_owned(),
-                );
-            };
-            out.insert("direction".to_owned(), json!("positive"));
-            put(&mut out, positive, "distance");
-            out.insert("distance2".to_owned(), json!(mm(negative)));
+            // SolidCraft has one non-blind end. A To Object end sets the side of the first
+            // travel, and `distance2` runs the other way, so an object end against the normal
+            // becomes the first side, run negative.
+            match (positive, negative) {
+                (positive, Side::Blind(negative)) => {
+                    out.insert("direction".to_owned(), json!("positive"));
+                    put(&mut out, positive, "distance");
+                    out.insert("distance2".to_owned(), json!(mm(negative)));
+                }
+                (Side::Blind(_), Side::ThroughAll) => {
+                    return Err(
+                        "a two-sided extrude running through all against the sketch normal is \
+                         not supported yet"
+                            .to_owned(),
+                    )
+                }
+                (Side::Blind(positive), negative) => {
+                    out.insert("direction".to_owned(), json!("negative"));
+                    put(&mut out, negative, "distance");
+                    out.insert("distance2".to_owned(), json!(mm(positive)));
+                }
+                _ => {
+                    return Err(
+                        "a two-sided extrude whose ends both reach an object or run through all \
+                         is not supported yet: SolidCraft gives only one side a non-blind end"
+                            .to_owned(),
+                    )
+                }
+            }
         }
         Some(other) => return Err(format!("its extent is {other}")),
         None => return Err("its extent is malformed".to_owned()),
     }
-    for side in ["side", "first", "second"]
-        .iter()
-        .filter_map(|key| extent.get(*key))
-    {
-        if let Some(draft) = number(side.get("draft")).filter(|draft| *draft != 0.0) {
-            if extent.get("kind").and_then(Value::as_str) != Some("one_sided") {
-                return Err(
-                    "draft on a symmetric or two-sided extrude is not supported yet".to_owned(),
-                );
-            }
-            // Both angles are measured outward along travel. SolidCraft's positive
-            // taper grows the section, including when travel opposes the normal.
+    let draft = |key: &str| {
+        extent
+            .get(key)
+            .and_then(|side| number(side.get("draft")))
+            .unwrap_or(0.0)
+    };
+    let kind = extent.get("kind").and_then(Value::as_str);
+    let (first, second) = if kind == Some("two_sided") {
+        (draft("first"), draft("second"))
+    } else {
+        (draft("side"), 0.0)
+    };
+    if first != 0.0 || second != 0.0 {
+        if kind != Some("one_sided")
+            && (!crate::VersionGate::MultiSideTaper.supported(ctx.target_version)
+                || same_side_span(Some(extent), forward)?.is_some())
+        {
+            return Err(
+                "draft on a symmetric or two-sided extrude is not supported yet".to_owned(),
+            );
+        }
+        // Both angles are outward along their own travel, even against the normal.
+        // A missing source draft is zero; write taper2 explicitly so SolidCraft's
+        // default (the first taper) cannot introduce draft on an undrafted side.
+        let (first, second) = if kind == Some("two_sided")
+            && ((out.get("direction").and_then(Value::as_str) == Some("positive")) != forward)
+        {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        out.insert(
+            "taper".to_owned(),
+            json!(format!("{} deg", first.to_degrees())),
+        );
+        if kind == Some("two_sided") {
             out.insert(
-                "taper".to_owned(),
-                json!(format!("{} deg", draft.to_degrees())),
+                "taper2".to_owned(),
+                json!(format!("{} deg", second.to_degrees())),
             );
         }
     }
     Ok(out)
+}
+
+/// The heights along the sketch normal, `(low, high)`, of a two-sided blind extrude whose
+/// second extent is negative. The second extent is a signed distance from the sketch plane,
+/// against the first side's travel; a negative one puts both ends on the same side of the plane.
+/// `None` when the second extent is not a negative blind length.
+fn same_side_span(extent: Option<&Value>, forward: bool) -> Result<Option<(f64, f64)>, String> {
+    let Some(extent) =
+        extent.filter(|e| e.get("kind").and_then(Value::as_str) == Some("two_sided"))
+    else {
+        return Ok(None);
+    };
+    let blind_length = |side: &str| -> Option<f64> {
+        let termination = extent.get(side)?.get("termination")?;
+        (termination.get("kind")?.as_str()? == "blind")
+            .then(|| number(termination.get("length")))
+            .flatten()
+            .filter(|length| length.is_finite())
+    };
+    let Some(second) = blind_length("second").filter(|length| *length < 0.0) else {
+        return Ok(None);
+    };
+    let first = blind_length("first")
+        .filter(|length| *length > 0.0)
+        .ok_or("a two-sided extrude with a negative second extent needs a blind first extent")?;
+    // Heights of the first and second ends along the sketch normal.
+    let (a, b) = if forward {
+        (first, -second)
+    } else {
+        (-first, second)
+    };
+    let (low, high) = if a < b { (a, b) } else { (b, a) };
+    if high - low <= 1e-9 {
+        return Err(
+            "its two extents cancel, leaving no thickness between the first and second end"
+                .to_owned(),
+        );
+    }
+    Ok(Some((low, high)))
 }
 
 /// One side's travel, as far as SolidCraft can follow it.
@@ -373,13 +928,16 @@ enum Side {
     Blind(f64),
     ThroughAll,
     ToObject([f64; 3], Option<f64>),
+    /// A parallel work plane or point after earlier geometry, through this point.
+    ToPlane([f64; 3]),
 }
 
 fn side(
     feature: &Value,
     side: Option<&Value>,
-    ctx: &Context,
+    ctx: &mut Context,
     normal: [f64; 3],
+    travel: [f64; 3],
 ) -> Result<Side, String> {
     let side = side.ok_or("its extent has no side")?;
     let termination = side.get("termination").unwrap_or(&Value::Null);
@@ -389,10 +947,76 @@ fn side(
             .map(Side::Blind)
             .ok_or_else(|| "its blind length is malformed".to_owned()),
         Some("through_all") => Ok(Side::ThroughAll),
-        Some("to_face") => Ok(Side::ToObject(
-            super::faces::pick(ctx, feature, termination.get("face"), normal)?,
-            number(termination.get("offset")),
-        )),
+        Some("to_face" | "to_shape") => {
+            let shape = termination.get("kind").and_then(Value::as_str) == Some("to_shape");
+            let selection = termination.get(if shape { "target" } else { "face" });
+            if shape {
+                let faces = selection.and_then(|selection| {
+                    match selection.get("kind").and_then(Value::as_str) {
+                        Some("faces") => selection.get("value"),
+                        Some("resolved" | "historical") => selection.pointer("/value/faces"),
+                        _ => None,
+                    }
+                    .and_then(Value::as_array)
+                });
+                if faces.is_some_and(|faces| faces.len() > 1) {
+                    return Err(
+                        "a to-shape target with multiple faces is not supported yet: SolidCraft To Object needs one face; a body or face-set termination has no matching extent"
+                            .to_owned(),
+                    );
+                }
+            }
+            let point = match super::faces::end_pick(
+                ctx,
+                feature,
+                selection,
+                normal,
+                crate::VersionGate::SlantedFaceExtent.supported(ctx.target_version),
+            ) {
+                Ok(point) => point,
+                Err(why) => {
+                    let historical = selection
+                        .filter(|s| s.get("kind").and_then(Value::as_str) == Some("historical"))
+                        .and_then(|s| s.get("value"));
+                    // A face of the feature's own input state, on a carrier the source states
+                    // as curved: say so, rather than only that it is not planar.
+                    let historical_surface = historical
+                        .and_then(|value| super::faces::historical_surface(ctx, feature, Some(value)))
+                        .filter(|kind| *kind != "plane");
+                    let why = match historical_surface {
+                        Some(kind) => format!(
+                            "an extrude ending on a curved ({kind}) face is not supported yet: \
+                             only a whole cylinder there can be proven against SolidCraft's \
+                             rebuild ({why})"
+                        ),
+                        None => why,
+                    };
+                    let why = if shape {
+                        format!("its to-shape face target is not supported yet: {why}")
+                    } else {
+                        why
+                    };
+                    let Some(value) = historical
+                        .filter(|value| super::face_profile::is_cylinder_end(feature, value, ctx))
+                    else {
+                        ctx.curved_end = if historical.is_some() {
+                            historical_surface.is_some()
+                        } else {
+                            super::faces::curved(ctx, feature, selection)
+                        };
+                        return Err(why);
+                    };
+                    super::face_profile::cylinder_end(feature, value, ctx, travel).inspect_err(
+                        |_| {
+                            ctx.curved_end = true;
+                        },
+                    )?
+                }
+            };
+            // ToShape carries only a face selection in CADIR; it has no offset or flip.
+            // Keep the same face proof and replay checks as a ToFace termination.
+            Ok(Side::ToObject(point, number(termination.get("offset"))))
+        }
         Some("to_plane") => {
             let plane = termination.get("plane").ok_or("its terminating plane is missing")?;
             let plane_normal = v3(plane.get("normal"))
@@ -409,14 +1033,18 @@ fn side(
             // the same face exists at this point of the timeline, unless the plane is
             // itself a face's surface: then a pick of that face ends at the same plane.
             let on_face = termination.get("source").and_then(Value::as_str) == Some("face_surface");
-            if ctx.builds && !on_face {
-                return Err(
-                    "a to-plane extrude ending at a work plane or point after earlier geometry is not supported yet: CADIR does not supply the input face geometry needed to distinguish a plane point from an existing body face"
-                        .to_owned(),
-                );
-            }
             let point = v3(plane.get("origin"))
                 .ok_or("its terminating plane origin is malformed")?;
+            if ctx.builds && !on_face {
+                // Other plane ends become a blind distance from the start to the plane.
+                if !crate::VersionGate::WorkPlaneExtent.supported(ctx.target_version) {
+                    return Err(
+                        "a to-plane extrude ending at a work plane or point after earlier geometry requires SolidCraft 0.46 or newer; choose a newer target to keep this feature editable"
+                            .to_owned(),
+                    );
+                }
+                return Ok(Side::ToPlane(point));
+            }
             Ok(Side::ToObject(point, None))
         }
         Some("to_vertex") => Err(
@@ -443,6 +1071,13 @@ fn put(out: &mut Map<String, Value>, side: Side, key: &str) {
         Side::ThroughAll => {
             out.insert(key.to_owned(), json!("0 mm"));
             out.insert("through_all".to_owned(), json!(true));
+        }
+        Side::ToPlane(point) => {
+            out.insert(key.to_owned(), json!("0 mm"));
+            out.insert(
+                PLANE_END.to_owned(),
+                json!({"x": point[0], "y": point[1], "z": point[2]}),
+            );
         }
     }
 }
@@ -471,11 +1106,43 @@ pub(super) fn operation(op: Option<&Value>) -> Result<&'static str, String> {
     }
 }
 
+/// The name of the one body a new-body extrude makes when the final model leaves it out and
+/// cadmpeg lists it in the extrude's result state, so a later feature can select it.
+fn generated_body_name(feature: &Value, ctx: &mut Context) -> Option<Vec<String>> {
+    let id = feature.get("id").and_then(Value::as_str)?;
+    let states: Vec<&Value> = ctx
+        .arena("feature_result_topologies")
+        .iter()
+        .filter(|state| state.get("output_of").and_then(Value::as_str) == Some(id))
+        .collect();
+    let [state] = states.as_slice() else {
+        return None;
+    };
+    let bodies: Vec<&str> = state
+        .get("members")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|member| member.get("kind").and_then(Value::as_str) == Some("body"))
+        .filter_map(|member| member.get("id").and_then(Value::as_str))
+        .collect();
+    let [local] = bodies.as_slice() else {
+        return None;
+    };
+    let name = (1..)
+        .map(|next| format!("Body {next}"))
+        .find(|candidate| !ctx.body_name_taken(candidate))?;
+    ctx.generated_bodies
+        .push(((id.to_owned(), (*local).to_owned()), name.clone()));
+    Some(vec![name])
+}
+
 /// The names of the bodies a new-body extrude makes. A body the source leaves unnamed gets
 /// "Body N", the first number not yet taken, so later features can still target it.
+/// Captured historical identity/name bindings take precedence over final output names.
+/// Without final outputs, a sole generated result can instead be named by its producer.
 ///
-/// Each named body's colour is recorded in `ctx.looks` under its name, so the replayed body
-/// keeps the colour the source gave it.
+/// Each named body's color is recorded in `ctx.looks` under its name, so the replayed body
+/// keeps the color the source gave it.
 pub(super) fn body_names(
     feature: &Value,
     ctx: &mut Context,
@@ -484,13 +1151,40 @@ pub(super) fn body_names(
     if operation != "new_body" {
         return None;
     }
-    let outputs = feature.get("outputs").and_then(Value::as_array)?;
-    if outputs.is_empty() {
-        return None;
+    let names = new_body_names(feature, ctx);
+    if names.is_none() {
+        ctx.unnamed_bodies = true;
     }
+    names
+}
+
+fn new_body_names(feature: &Value, ctx: &mut Context) -> Option<Vec<String>> {
+    if feature
+        .pointer("/source_properties/historical_bodies")
+        .is_some()
+    {
+        let bindings = super::reference::body_bindings(feature).ok().flatten()?;
+        if bindings.is_empty()
+            || bindings
+                .iter()
+                .any(|(_, name)| ctx.named_bodies.iter().any(|(_, taken)| taken == name))
+        {
+            return None;
+        }
+        let names = bindings.iter().map(|(_, name)| name.clone()).collect();
+        ctx.named_bodies.extend(bindings);
+        return Some(names);
+    }
+    let Some(outputs) = feature
+        .get("outputs")
+        .and_then(Value::as_array)
+        .filter(|outputs| !outputs.is_empty())
+    else {
+        return generated_body_name(feature, ctx);
+    };
     let rows: Vec<Option<&Value>> = outputs
         .iter()
-        .map(|id| Some(ctx.row("bodies", id.as_str()?)))
+        .map(|id| Some(ctx.output_body(feature, id.as_str()?)))
         .collect::<Option<_>>()?;
     // An output ID alone cannot prove a consumed body's identity. A single output
     // and a single history body from this producer establish the correspondence;
@@ -517,7 +1211,9 @@ pub(super) fn body_names(
     let mut taken: std::collections::BTreeSet<String> = ctx
         .named_bodies
         .iter()
-        .map(|(_, name)| name.clone())
+        .map(|(_, name)| name)
+        .chain(ctx.generated_bodies.iter().map(|(_, name)| name))
+        .cloned()
         .collect();
     let given: Vec<Option<String>> = rows
         .iter()
@@ -553,7 +1249,7 @@ pub(super) fn body_names(
     Some(names)
 }
 
-/// A CADIR colour (`{r, g, b, a}`, 0 to 1) as a SolidCraft look.
+/// A CADIR color (`{r, g, b, a}`, 0 to 1) as a SolidCraft look.
 pub(super) fn look(color: &Value) -> Option<Value> {
     let channel = |key: &str| number(color.get(key)).filter(|c| (0.0..=1.0).contains(c));
     let rgb = [channel("r")?, channel("g")?, channel("b")?].map(|c| (c * 255.0).round() as u8);
@@ -567,7 +1263,7 @@ pub(super) fn look(color: &Value) -> Option<Value> {
 
 /// A length as a SolidCraft expression.
 fn mm(length: f64) -> String {
-    format!("{length} mm")
+    format!("{} mm", super::helpers::clean(length))
 }
 
 #[cfg(test)]
@@ -579,13 +1275,23 @@ mod tests {
             &Value::Null,
             extent,
             forward,
-            &Context::testing(&Value::Null),
+            &mut Context::testing(&Value::Null),
             [0.0, 0.0, 1.0],
         )
     }
 
     fn blind(length: f64) -> Value {
         json!({"termination": {"kind": "blind", "length": length}})
+    }
+
+    #[test]
+    fn unnamed_seed_requires_one_unmodified_body_producer() {
+        let seed = json!({"type":"extrude", "operation":"new_body"});
+        let sketch = json!({"type":"sketch"});
+        assert!(sole_unnamed_seed(&[sketch.clone(), seed.clone(), sketch]));
+        assert!(!sole_unnamed_seed(&[]));
+        assert!(!sole_unnamed_seed(&[seed.clone(), seed.clone()]));
+        assert!(!sole_unnamed_seed(&[seed, json!({"type":"remove"})]));
     }
 
     #[test]
@@ -639,7 +1345,28 @@ mod tests {
     }
 
     #[test]
-    fn colours_become_looks() {
+    fn split_only_the_previously_unrepresentable_extents() {
+        let blind = blind(3.0);
+        let all = json!({"termination":{"kind":"through_all"}});
+        let object = json!({"termination":{"kind":"to_face"}});
+        for (first, second, positive, negative) in [
+            (&blind, &blind, false, false),
+            (&all, &blind, false, true),
+            (&blind, &all, true, false),
+            (&object, &blind, false, false),
+            (&blind, &object, false, false),
+            (&all, &all, true, true),
+            (&object, &all, true, true),
+            (&object, &object, true, true),
+        ] {
+            let definition = json!({"extent":{"kind":"two_sided", "first":first, "second":second}});
+            assert_eq!(split_extent(&definition, true), positive);
+            assert_eq!(split_extent(&definition, false), negative);
+        }
+    }
+
+    #[test]
+    fn colors_become_looks() {
         assert_eq!(
             look(&json!({"r": 1.0, "g": 0.5, "b": 0.0, "a": 0.25})),
             Some(json!({"name": "#ff8000", "color": [255, 128, 0], "opacity": 0.25}))

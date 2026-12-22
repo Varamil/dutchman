@@ -12,9 +12,9 @@ use crate::{verify, SolidCraftWriter, Verification};
 const MAX_BODIES: usize = 4096;
 /// Relative tolerance for advisory volume and area comparisons.
 const RELATIVE: f64 = 0.01;
-/// Absolute placement/extent tolerance in millimetres, before relative size allowance.
+/// Absolute placement/extent tolerance in millimeters, before relative size allowance.
 const POSITION_MM: f64 = 0.1;
-/// Keep a one millimetre move detectable even on a large body.
+/// Keep a one millimeter move detectable even on a large body.
 const POSITION_CEILING_MM: f64 = 0.5;
 const POSITION_DIAGONAL_RELATIVE: f64 = 0.001;
 
@@ -32,7 +32,7 @@ pub fn topology(model: &Model) -> Vec<Value> {
     let shells: std::collections::BTreeMap<_, _> = topology
         .shells
         .iter()
-        .filter(|s| topology.shell_faces(&s.id).take(2).count() > 1)
+        .filter(|s| topology.stated_shell_faces(&s.id).take(2).count() > 1)
         .map(|s| (&s.id, &s.region))
         .collect();
     let regions: std::collections::BTreeMap<_, _> =
@@ -47,7 +47,9 @@ pub fn topology(model: &Model) -> Vec<Value> {
         .faces
         .iter()
         .enumerate()
-        .filter(|(_, face)| face.loops.is_empty() && surfaces.contains(&face.surface))
+        .filter(|(_, face)| {
+            face.loops.stated().next().is_none() && surfaces.contains(&face.surface)
+        })
         .filter_map(|(index, face)| {
             let region = shells.get(&face.shell)?;
             let body = bodies.get(regions.get(region)?)?;
@@ -227,7 +229,7 @@ fn render_designs(
         let design = folder.join(format!("{name}.sc"));
         let png = folder.join(format!("{name}.png"));
         std::fs::write(&design, bytes).map_err(|_| ())?;
-        let mut child = crate::verify::spawn(cli, |command| {
+        let mut child = crate::verify::spawn(cli, "render a comparison picture", |command| {
             command
                 .arg("snapshot")
                 .arg(&design)
@@ -503,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn one_millimetre_move_and_floating_part_are_detected_at_every_scale() {
+    fn one_millimeter_move_and_floating_part_are_detected_at_every_scale() {
         for size in [10.0, 1000.0, 10_000.0] {
             let source = json!({"volume_mm3": size * 100.0, "area_mm2": size * 40.0 + 200.0,
                 "bbox": {"min": [0.0, 0.0, 0.0], "max": [size, 10.0, 10.0]}});
@@ -589,6 +591,7 @@ mod tests {
         .unwrap();
         let part = source.clone();
         let origin = dutchman_core::Placement {
+            unproven: false,
             name: None,
             part: 0,
             transform: dutchman_core::placement::IDENTITY,

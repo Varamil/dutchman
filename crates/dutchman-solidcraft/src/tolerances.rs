@@ -14,42 +14,47 @@ pub(crate) const VOLUME_RELATIVE: f64 = 1e-4;
 /// box diagonal from its faces.
 pub(crate) const MESH_CHORD_RELATIVE: f64 = 5e-5;
 
-/// The closest, in millimetres, SolidCraft's measuring mesh keeps to a body's faces.
+/// The closest, in millimeters, SolidCraft's measuring mesh keeps to a body's faces.
 pub(crate) const MESH_CHORD_FLOOR_MM: f64 = 1e-4;
 
-/// The least a body's centre or box corner may move, in millimetres, between the replay and
+/// The least a body's center or box corner may move, in millimeters, between the replay and
 /// the original.
 pub(crate) const POSITION_MIN_MM: f64 = 0.01;
 
-/// The share of the larger box diagonal a body's centre or box corner may move: four mesh
+/// The share of the larger box diagonal a body's center or box corner may move: four mesh
 /// chords.
 pub(crate) const POSITION_DIAGONAL_RELATIVE: f64 = 4.0 * MESH_CHORD_RELATIVE;
 
 /// The relative difference in body area at which a replay no longer matches the original.
 pub(crate) const AREA_RELATIVE: f64 = 1e-3;
 
-/// A body the source stores with its own exact box: the least its centre may differ from a
-/// replayed body's, in millimetres, and the share of the replayed box diagonal.
+/// Named parameter replies rounded 10/3 mm to 3.33333333333 (1e-12 relative)
+/// and 1 rad to 57.2957795131 degrees (3.1e-13 relative). Five times the
+/// larger observed error permits serialization roundoff, scaled by max(1, |source|).
+pub(crate) const PARAMETER_RELATIVE: f64 = 5e-12;
+
+/// A body the source stores with its own exact box: the least its center may differ from a
+/// replayed body's, in millimeters, and the share of the replayed box diagonal.
 pub(crate) const STORED_EXACT: (f64, f64) = (0.5, 0.01);
 
 /// A body the source stores with a box over sampled points: the same two numbers.
 pub(crate) const STORED_SAMPLED: (f64, f64) = (1.0, 0.02);
 
-/// A body volume, in cubic millimetres, below which SolidCraft gives the body none.
+/// A body volume, in cubic millimeters, below which SolidCraft gives the body none.
 pub(crate) const NO_VOLUME_MM3: f64 = 1e-6;
 
-/// Fillet and chamfer input-edge proof: how far apart two positions may be, in millimetres.
+/// Fillet and chamfer input-edge proof: how far apart two positions may be, in millimeters.
 pub(crate) const EDGE_POSITION_MM: f64 = 1e-6;
 
 /// Fillet and chamfer input-edge proof: how far from square or parallel two unit directions
 /// may be.
 pub(crate) const EDGE_DIRECTION: f64 = 1e-6;
 
-/// Fillet and chamfer input-edge proof: how far, in millimetres, the nearest rebuilt edge must
+/// Fillet and chamfer input-edge proof: how far, in millimeters, the nearest rebuilt edge must
 /// be for a refusal to blame the rebuilt body rather than the position tolerance.
 pub(crate) const EDGE_BLAME_MM: f64 = 0.01;
 
-/// Profile face proof: how far apart two positions may be, in millimetres.
+/// Profile face proof: how far apart two positions may be, in millimeters.
 pub(crate) const FACE_POSITION_MM: f64 = 1e-5;
 
 /// Profile face proof: how far from square or parallel two unit directions may be.
@@ -62,7 +67,7 @@ pub(crate) const FACE_AREA_STRAIGHT: f64 = 1e-4;
 /// SolidCraft measures from a mesh a little under the exact area.
 pub(crate) const FACE_AREA_CURVED: f64 = 0.02;
 
-/// Profile face proof: how far, in millimetres, a rebuilt face's plane may be from the
+/// Profile face proof: how far, in millimeters, a rebuilt face's plane may be from the
 /// sketch plane.
 pub(crate) const FACE_PLANE_MM: f64 = 1e-4;
 
@@ -78,14 +83,14 @@ pub(crate) const FACE_ARC_RADIUS: f64 = 1e-3;
 /// span may be from its own.
 pub(crate) const FACE_TURN_RAD: f64 = 2e-3;
 
-/// Extrude end-cap proof: the least, in square millimetres, and the share of the source's cap
+/// Extrude end-cap proof: the least, in square millimeters, and the share of the source's cap
 /// area that the swept profile's area may differ by.
 pub(crate) const CAP_AREA: (f64, f64) = (1.0, 0.03);
 
-/// Extrude end-cap proof: how far, in millimetres, a face's plane may be from the end plane.
+/// Extrude end-cap proof: how far, in millimeters, a face's plane may be from the end plane.
 pub(crate) const CAP_PLANE_MM: f64 = 1e-4;
 
-/// The tolerances a history check uses, as report fields. Every number is a millimetre
+/// The tolerances a history check uses, as report fields. Every number is a millimeter
 /// distance, a unitless share (a fraction of the size it applies to) or a radian angle, as
 /// its name says.
 pub fn report() -> Value {
@@ -100,7 +105,15 @@ pub fn report() -> Value {
             "mesh_chord_relative": MESH_CHORD_RELATIVE,
             "mesh_chord_floor_mm": MESH_CHORD_FLOOR_MM,
             "face_count": "not compared: SolidCraft merges faces that share a surface",
-            "centre": "the centre of each body's box, not its centre of mass",
+            "center": "the center of each body's box, not its center of mass",
+        },
+        "source_comparison": {
+            "parameter_relative": PARAMETER_RELATIVE,
+            "parameter_scale_floor": 1.0,
+            "centroid_min_mm": POSITION_MIN_MM,
+            "centroid_diagonal_relative": POSITION_DIAGONAL_RELATIVE,
+            "counts": "raw kernel counts are informational; available merged analytic face counts must match; edge counts are informational; free-form or mesh totals are not compared; analytic surface-kind counts must match when available, or meet source minimums when the source has free-form faces",
+            "manifold": "not checked: no explicit evaluator result",
         },
         "stored_bodies": {
             "exact_box_min_mm": STORED_EXACT.0,
@@ -163,11 +176,26 @@ mod tests {
     }
 
     #[test]
+    fn the_report_spells_the_box_center_field_in_american() {
+        let report = report();
+        assert!(report["replay"]["center"].is_string());
+        assert!(report["replay"].get("centre").is_none());
+    }
+
+    #[test]
     fn the_report_states_the_numbers_the_checks_use() {
         let report = report();
         assert_eq!(report["version"], 1);
         assert_eq!(report["replay"]["volume_relative"], crate::VOLUME_TOLERANCE);
         assert_eq!(report["replay"]["area_relative"], 1e-3);
+        assert_eq!(
+            report["source_comparison"]["parameter_relative"],
+            PARAMETER_RELATIVE
+        );
+        assert_eq!(
+            report["source_comparison"]["centroid_min_mm"],
+            POSITION_MIN_MM
+        );
         assert_eq!(report["replay"]["position_min_mm"], 0.01);
         assert_eq!(report["replay"]["position_diagonal_relative"], 2e-4);
         assert_eq!(report["stored_bodies"]["exact_box_min_mm"], 0.5);

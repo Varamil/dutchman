@@ -22,32 +22,41 @@ const STATE_SCHEMA: &str = "dutchman.watch-state/1";
 #[derive(Args)]
 pub struct Command {
     /// Inbox to search recursively. Inputs are only read.
+    #[arg(verbatim_doc_comment)]
     pub inbox: PathBuf,
     /// Destination folder, outside the inbox.
     #[arg(long)]
+    #[arg(verbatim_doc_comment)]
     pub out_dir: PathBuf,
     /// Seconds between scans.
-    #[arg(long, default_value = "5")]
+    #[arg(allow_hyphen_values = true, value_parser = crate::numeric_options::interval, long, default_value = "5")]
+    #[arg(verbatim_doc_comment)]
     pub interval: std::num::NonZeroU64,
     /// Seconds size and modification time must stay unchanged.
-    #[arg(long, default_value_t = 10)]
+    #[arg(allow_hyphen_values = true, value_parser = crate::numeric_options::settle, long, default_value_t = 10)]
+    #[arg(verbatim_doc_comment)]
     pub settle: u64,
     /// Scan once, convert ready files, and exit.
     #[arg(long)]
+    #[arg(verbatim_doc_comment)]
     pub once: bool,
     /// Maximum simultaneous conversions (default: cores, at most 8).
-    #[arg(long)]
+    #[arg(allow_hyphen_values = true, value_parser = crate::numeric_options::jobs, long)]
+    #[arg(verbatim_doc_comment)]
     pub jobs: Option<std::num::NonZeroUsize>,
     /// Seconds allowed per conversion.
-    #[arg(long, default_value_t = worker::DEFAULT_TIMEOUT.as_secs())]
+    #[arg(allow_hyphen_values = true, value_parser = crate::numeric_options::timeout, long, default_value_t = worker::DEFAULT_TIMEOUT.as_secs())]
+    #[arg(verbatim_doc_comment)]
     pub timeout: u64,
     /// Megabytes allowed per conversion (0: unlimited).
-    #[arg(long, default_value_t = worker::DEFAULT_MAX_MEMORY_MB)]
+    #[arg(allow_hyphen_values = true, value_parser = crate::numeric_options::max_memory, long, default_value_t = worker::DEFAULT_MAX_MEMORY_MB)]
+    #[arg(verbatim_doc_comment)]
     pub max_memory: u64,
     #[command(flatten)]
     pub options: ConvertOptions,
     /// Print one JSON event per line.
     #[arg(long)]
+    #[arg(verbatim_doc_comment)]
     pub json: bool,
 }
 
@@ -68,7 +77,8 @@ fn stamp(path: &Path) -> Result<Stamp, String> {
     })
 }
 
-fn hash(path: &Path) -> Result<String, String> {
+/// The SHA-256 of a file, as lowercase hex.
+pub(crate) fn hash(path: &Path) -> Result<String, String> {
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut digest = Sha256::new();
     let mut buffer = [0; 64 * 1024];
@@ -101,9 +111,25 @@ fn ignored(path: &Path) -> bool {
 }
 
 fn atomic_json(path: &Path, value: &Value) -> Result<(), String> {
+    atomic_with(path, |file| {
+        serde_json::to_writer(file, value).map_err(|e| e.to_string())
+    })
+}
+
+/// Writes `path` whole or not at all: a temporary file in its folder, synced, then renamed.
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_with(path, |file| {
+        file.write_all(bytes).map_err(|e| e.to_string())
+    })
+}
+
+fn atomic_with(
+    path: &Path,
+    write: impl FnOnce(&mut tempfile::NamedTempFile) -> Result<(), String>,
+) -> Result<(), String> {
     let parent = path.parent().ok_or("destination has no parent folder")?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    serde_json::to_writer(&mut temporary, value).map_err(|e| e.to_string())?;
+    write(&mut temporary)?;
     temporary.flush().map_err(|e| e.to_string())?;
     temporary.as_file().sync_all().map_err(|e| e.to_string())?;
     temporary.persist(path).map_err(|e| e.to_string())?;
@@ -151,10 +177,7 @@ fn run_prepared(command: Command, quiet: bool, stopped: &mut bool) -> Result<boo
                 .into(),
         );
     }
-    let stop = Arc::new(AtomicBool::new(false));
-    let signal = Arc::clone(&stop);
-    ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))
-        .map_err(|e| format!("cannot listen for shutdown: {e}"))?;
+    let stop = crate::shutdown::graceful_shutdown()?;
     let inbox = std::fs::canonicalize(&command.inbox).map_err(|e| e.to_string())?;
     if !inbox.is_dir() {
         return Err("choose an inbox folder".into());
@@ -256,6 +279,22 @@ fn run_loop(
             active.remove(&pending.relative);
             active_outputs.remove(&pending.job.output);
             running = running.saturating_sub(1);
+            // A worker stopped by the shutdown grace limit has not completed this input.
+            // Leave its old outputs and content identity alone so a restart can retry it.
+            if interrupted_by_shutdown(&report) {
+                emit(
+                    command,
+                    "failed",
+                    &pending.relative,
+                    pending.started,
+                    report
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    Some(&report),
+                )?;
+                continue;
+            }
             // The next scan settles a changed upload again; never record a hash for other bytes.
             if stamp(&pending.job.input).ok().as_ref() != Some(&pending.stamp)
                 || hash(&pending.job.input).ok().as_ref() != Some(&pending.digest)
@@ -271,6 +310,9 @@ fn run_loop(
                 )?;
                 continue;
             }
+            // Watch protects what is not its own: an output that another input or the user made is
+            // skipped and reported, never replaced and never written under a numbered name (a
+            // changed upload would pile up copies). Its own earlier output is refreshed.
             let output = &pending.job.output;
             let success = report.get("ok") == Some(&json!(true));
             let sidecar = output.with_extension(if success {
@@ -283,10 +325,9 @@ fn run_loop(
             } else {
                 vec![sidecar.clone()]
             };
-            let blocked = destinations.iter().any(|path| {
-                !owned_or_absent(state, out, path, &pending.relative)
-                    || command.options.no_clobber && path.exists()
-            });
+            let blocked = destinations
+                .iter()
+                .any(|path| !owned_or_absent(state, out, path, &pending.relative));
             let outcome = if blocked {
                 "skipped"
             } else {
@@ -308,6 +349,24 @@ fn run_loop(
                 let staged_report = stage.path().join("report.json");
                 atomic_json(&staged_report, &report)?;
                 publish(&staged_report, &sidecar, state, out, &pending.relative)?;
+                if success && !command.options.no_link_record {
+                    let record = crate::link::record(
+                        &pending.job.input,
+                        output,
+                        &command.options,
+                        &report,
+                        &crate::link::Source::with_digest(
+                            &pending.job.input,
+                            pending.digest.clone(),
+                        ),
+                    )?;
+                    let staged_record = stage.path().join("link.json");
+                    crate::link::write_file(&staged_record, &record)?;
+                    let record_path = crate::link::path_for(output);
+                    if owned_or_absent(state, out, &record_path, &pending.relative) {
+                        publish(&staged_record, &record_path, state, out, &pending.relative)?;
+                    }
+                }
                 // Remove an obsolete sidecar only when its bytes still belong to us.
                 let obsolete = output.with_extension(if success {
                     "failed.json"
@@ -355,11 +414,12 @@ fn run_loop(
         let stopping = stop.load(Ordering::Relaxed);
         if (stopping || command.once && scanned) && active.is_empty() {
             atomic_json(state_path, state)?;
-            return Ok((!failed, stopping));
+            // A service that is told to stop did its job; a single pass still reports failures.
+            return Ok(((stopping && !command.once) || !failed, stopping));
         }
         if !stopping && (!command.once || !scanned) && Instant::now() >= next_scan {
             let mut plan = batch::plan_filtered(&[inbox.to_path_buf()], out, |path| !ignored(path));
-            batch::prepare(&mut plan.jobs, &command.options);
+            batch::prepare_options(&mut plan.jobs, &command.options);
             let mut seen = BTreeSet::new();
             for job in plan.jobs {
                 if stop.load(Ordering::Relaxed) {
@@ -480,7 +540,11 @@ fn run_loop(
             job.output = staged;
             job.replace = false;
             let program = program.clone();
-            let options = command.options.clone();
+            // The record names the published output, so it is written after publishing.
+            let options = ConvertOptions {
+                no_link_record: true,
+                ..command.options.clone()
+            };
             let limits = settings.limits.clone();
             let sender = sender.clone();
             let stop = Arc::clone(&stop);
@@ -594,15 +658,38 @@ fn emit(
     message: &str,
     report: Option<&Value>,
 ) -> Result<(), String> {
+    write_event(
+        SCHEMA,
+        command.json,
+        (outcome, outcome),
+        path,
+        started,
+        message,
+        report,
+    )
+}
+
+/// Writes one line on stdout: a JSON event of `schema` when `json` is set (`event` is the first
+/// of `names`), else text led by the second name. Shared with `dutchman sync`.
+pub(crate) fn write_event(
+    schema: &str,
+    json: bool,
+    names: (&str, &str),
+    path: &Path,
+    started: Instant,
+    message: &str,
+    report: Option<&Value>,
+) -> Result<(), String> {
+    let (outcome, label) = names;
     let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let event = json!({"schema": SCHEMA, "event": outcome, "path": path.to_string_lossy(), "elapsed_ms": elapsed, "message": message, "report": report});
+    let event = json!({"schema": schema, "event": outcome, "path": path.to_string_lossy(), "elapsed_ms": elapsed, "message": message, "report": report});
     let mut stdout = std::io::stdout().lock();
-    if command.json {
+    if json {
         writeln!(stdout, "{event}")
     } else {
         writeln!(
             stdout,
-            "{outcome} {} ({elapsed} ms) {message}",
+            "{label} {} ({elapsed} ms) {message}",
             one_line(&path.to_string_lossy()),
             message = one_line(message)
         )
@@ -678,4 +765,25 @@ fn owner(input: &Path) -> String {
         .map_or_else(|| input.to_path_buf(), |(part, _)| part)
         .to_string_lossy()
         .into_owned()
+}
+
+/// Shutdown is an unfinished attempt, rather than a remembered conversion failure.
+fn interrupted_by_shutdown(report: &Value) -> bool {
+    report.pointer("/error/code").and_then(Value::as_str) == Some("shutdown")
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_shutdown_interruption_leaves_the_input_for_retry() {
+        assert!(interrupted_by_shutdown(&json!({
+            "ok": false, "error": {"kind": "canceled", "code": "shutdown"}
+        })));
+        assert!(!interrupted_by_shutdown(&json!({"ok": true})));
+        assert!(!interrupted_by_shutdown(&json!({
+            "ok": false, "error": {"kind": "worker_exit", "code": "SIGTERM"}
+        })));
+    }
 }

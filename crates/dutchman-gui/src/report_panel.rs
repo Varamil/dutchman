@@ -8,36 +8,25 @@ use eframe::egui::{self, Align, CornerRadius, Frame, Layout, Margin, RichText, S
 
 use crate::theme::{self, Palette};
 
-/// The panel's heading: the question every result leaves open.
+// The panel's own text is in the translation catalogs under `report_panel.*`. The constants
+// below keep the English of the strings that tests outside the crate look for.
+
+/// The panel's heading, in English: `report_panel.question` in the catalogs. The "Report a
+/// problem" link's hover still shows it in English. Tests outside the crate look for it.
 pub const QUESTION: &str = "Is there a problem? Is something missing?";
-/// Under the heading before any file has been converted.
-pub const NO_FILE_INTRO: &str =
-    "Tell us on Discord, before or after you convert. A GitHub issue is the backup.";
-/// Under the heading while the file it is about is still converting.
-pub const RUNNING_INTRO: &str = "Taking a long time, or stuck? Tell us while it runs.";
-/// The STEP card's advice, shorter than the web page's so the cards stay one height.
-pub const STEP_TEXT: &str =
-    "A STEP export of the same design, at the same version and part positions, lets us check \
-     every part.";
-/// The DM card's hint when no finished file is chosen.
-pub const DM_GENERAL: &str = "Paste the message and say what's wrong.";
-/// Shown on the Discord card once its invite has opened.
-pub const JOIN_DONE: &str = "The invite opened in your browser. Then go to step 2.";
-/// Shown on the DM card once its message is copied, for a file dragged into the DM.
+/// The DM card's line once its message is copied for a file dragged into the DM, in English:
+/// `report_panel.dm_done_drag` in the catalogs. Tests outside the crate look for it.
 pub const DM_DONE_DRAG: &str =
     "Copied. Paste it into the DM, say what's wrong, then drag the file in.";
-/// Shown on the DM card once its message is copied, for a file sent by upload link.
-pub const DM_DONE_LINK: &str =
-    "Copied. Paste it into the DM and say what's wrong; Dutchy replies with an upload link.";
-/// Shown on the DM card once its message is copied, with no file to send.
-pub const DM_DONE: &str = "Copied. Paste it into the DM and say what's wrong.";
-/// Shown under the GitHub link once the blank form opened.
-pub const GITHUB_OPENED: &str = "The GitHub form opened in your browser. Never attach the design.";
-/// The folded section with the anonymous summary, the AI prompt and Diagnose.
+/// The folded section's header, in English: `report_panel.more` in the catalogs. Tests
+/// outside the crate look for it.
 pub const MORE: &str = "More";
-/// Shown once a claim code is copied for updates on a sent report.
-pub const UPDATES_COPIED: &str = "A claim code is copied. Join our Discord server (step 1) if you \
-     haven't, then paste the code on its own in Dutchy's DM to get updates on this report.";
+/// The button that reviews a report and sends it, in English: `report_panel.cloud_report` in
+/// the catalogs. Tests outside the crate look for it.
+pub const CLOUD_REPORT_BUTTON: &str = "Review and send report";
+/// Why that button is disabled while the file is still converting, in English:
+/// `report_panel.cloud_report_wait` in the catalogs. Tests outside the crate look for it.
+pub const CLOUD_REPORT_WAIT: &str = "Available when this file finishes";
 /// The bottom bar's line after Stop.
 pub const STOPPING: &str = "Stopping the converter and its children. No other file starts.";
 /// The Stop button once pressed.
@@ -62,8 +51,12 @@ pub struct Card<'a> {
     pub done: Option<&'a str>,
 }
 
+/// Titles that replace the cards' own, so a screenshot test can show long translations.
+#[cfg(feature = "test-support")]
+pub static TITLES_FOR_TEST: std::sync::Mutex<Option<[String; 3]>> = std::sync::Mutex::new(None);
+
 /// The narrowest a card gets before the cards wrap onto another line.
-const MIN_CARD_WIDTH: f32 = 190.0;
+const MIN_CARD_WIDTH: f32 = 175.0;
 /// The step number's circle.
 const BADGE: f32 = 20.0;
 
@@ -91,11 +84,21 @@ pub fn cards(
         ui.columns(across, |columns| {
             for (column, (ui, card)) in columns.iter_mut().zip(chunk).enumerate() {
                 let number = line * across + column + 1;
+                #[cfg(feature = "test-support")]
+                let title_text = TITLES_FOR_TEST
+                    .lock()
+                    .ok()
+                    .and_then(|titles| titles.as_ref().and_then(|t| t.get(number - 1).cloned()))
+                    .unwrap_or_else(|| card.title.to_owned());
+                #[cfg(not(feature = "test-support"))]
+                let title_text = card.title.to_owned();
+                let title_text = crate::i18n::result_text(&title_text);
                 let natural_id = base.with(("natural", number));
                 let natural = ui
                     .data(|data| data.get_temp::<f32>(natural_id))
                     .unwrap_or(0.0);
                 let spare = (tallest - natural).max(0.0);
+                let button_id = base.with("button-height");
                 let advice = card.button.is_none();
                 let frame = if advice {
                     Frame::new()
@@ -111,18 +114,21 @@ pub fn cards(
                         ui.set_width(ui.available_width());
                         theme::compact_rows(ui);
                         let top = ui.cursor().top();
-                        ui.horizontal(|ui| {
+                        // One row each for the title, the button and the note, the same height
+                        // in every card, so they line up whatever the title's length.
+                        ui.horizontal_top(|ui| {
                             badge(ui, p, number, advice);
-                            ui.add(
-                                egui::Label::new(RichText::new(card.title).strong().color(p.ink))
-                                    .wrap(),
-                            );
+                            fit_title(ui, p, &title_text);
                         });
-                        ui.add_space(spare);
                         if let Some((label, step)) = card.button {
-                            if ui.add(filled(p, label)).clicked() {
+                            let response = ui.add(filled(p, &crate::i18n::result_text(label)));
+                            ui.data_mut(|data| data.insert_temp(button_id, response.rect.height()));
+                            if response.clicked() {
                                 pressed = Some(step);
                             }
+                        } else {
+                            let height = ui.data(|data| data.get_temp::<f32>(button_id));
+                            ui.add_space(height.unwrap_or(0.0));
                         }
                         // Left-aligned: a justified column would stretch the gaps between words.
                         ui.with_layout(Layout::top_down(Align::Min), |ui| match card.done {
@@ -130,9 +136,14 @@ pub fn cards(
                                 ui.label(RichText::new(done).small().strong().color(p.ink));
                             }
                             None => {
-                                ui.label(RichText::new(card.hint).small().color(p.tide));
+                                ui.label(
+                                    RichText::new(crate::i18n::result_text(card.hint))
+                                        .small()
+                                        .color(p.tide),
+                                );
                             }
                         });
+                        ui.add_space(spare);
                         let height = ui.cursor().top() - top - spare;
                         ui.data_mut(|data| data.insert_temp(natural_id, height));
                         measured = measured.max(height);
@@ -146,6 +157,14 @@ pub fn cards(
         ui.ctx().request_repaint();
     }
     pressed
+}
+
+/// Card titles wrap at their normal font size without clipping.
+fn fit_title(ui: &mut egui::Ui, p: &Palette, title: &str) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let line = ui.fonts_mut(|fonts| fonts.row_height(&font));
+    ui.set_min_height(2.0 * line);
+    ui.add(egui::Label::new(egui::RichText::new(title).color(p.ink)).wrap());
 }
 
 /// The step's number in a circle: filled for a step with a button, outlined for advice.
@@ -174,7 +193,7 @@ fn badge(ui: &mut egui::Ui, p: &Palette, number: usize, advice: bool) {
     );
 }
 
-/// The one primary button of a card: filled with the accent colour, no outline.
+/// The one primary button of a card: filled with the accent color, no outline.
 pub fn filled<'a>(p: &Palette, label: &'a str) -> egui::Button<'a> {
     egui::Button::new(
         RichText::new(label)
@@ -241,6 +260,7 @@ pub fn general_message(elapsed_ms: Option<u64>) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::i18n::{self, Locale, Text};
 
     fn facts(id: &str) -> MessageFacts<'_> {
         MessageFacts {
@@ -249,6 +269,21 @@ mod tests {
             size_bytes: Some(2048),
             step: None,
         }
+    }
+
+    #[test]
+    fn an_incomplete_file_names_its_reason_not_unknown() {
+        let policy = ReportPolicy::bundled();
+        let mut report = serde_json::json!({"ok": false, "missing_linked_components":
+            {"count": 42, "message": "42 linked components aren't in this file."}});
+        dutchman::json::ensure_reason(&mut report);
+        let facts = MessageFacts {
+            code: dutchman::present::error_code(&report),
+            ..facts("0123456789abcdef")
+        };
+        let text = dm_message(policy, &facts, false, None);
+        assert!(text.contains("Error: missing_linked_components."), "{text}");
+        assert!(!text.contains("Error: unknown"), "{text}");
     }
 
     #[test]
@@ -285,5 +320,104 @@ mod tests {
         assert!(text.ends_with("What's wrong or missing: "));
         let running = general_message(Some(61_000));
         assert!(running.contains("(1 min 1 s elapsed)"), "{running}");
+    }
+
+    /// Each string the panel takes from the catalogs, with the English it had in the code.
+    const ENGLISH: &[(Text, &str)] = &[
+        (
+            Text::ReportPanelQuestion,
+            "Is there a problem? Is something missing?",
+        ),
+        (
+            Text::ReportPanelNoFileIntro,
+            "Tell us on Discord, before or after you convert. A GitHub issue is the backup.",
+        ),
+        (
+            Text::ReportPanelRunningIntro,
+            "Taking a long time, or stuck? Tell us while it runs.",
+        ),
+        (
+            Text::ReportPanelStepHint,
+            "A STEP export of the same design, at the same version and part positions, lets us \
+             check every part.",
+        ),
+        (
+            Text::ReportPanelDmGeneral,
+            "Paste the message and say what's wrong.",
+        ),
+        (
+            Text::ReportPanelJoinDone,
+            "The invite opened in your browser. Then go to step 2.",
+        ),
+        (
+            Text::ReportPanelDmDoneDrag,
+            "Copied. Paste it into the DM, say what's wrong, then drag the file in.",
+        ),
+        (
+            Text::ReportPanelDmDoneLink,
+            "Copied. Paste it into the DM and say what's wrong; Dutchy replies with an upload link.",
+        ),
+        (
+            Text::ReportPanelDmDone,
+            "Copied. Paste it into the DM and say what's wrong.",
+        ),
+        (
+            Text::ReportPanelGithubOpened,
+            "The GitHub form opened in your browser. Never attach the design.",
+        ),
+        (Text::ReportPanelNotOnDiscord, "Not on Discord?"),
+        (Text::ReportPanelCloudReport, "Review and send report"),
+        (
+            Text::ReportPanelCloudReportWait,
+            "Available when this file finishes",
+        ),
+        (Text::ReportPanelMore, "More"),
+        (
+            Text::ReportPanelUpdatesCopied,
+            "A claim code is copied. Join our Discord (step 1) if you haven't, then paste the \
+             code on its own in Dutchy's DM to get updates on this report.",
+        ),
+    ];
+
+    #[test]
+    fn the_panel_reads_as_before_in_english_and_in_a_language_with_every_string_pending() {
+        for locale in [Locale::En, Locale::Pending] {
+            for (text, english) in ENGLISH {
+                assert_eq!(
+                    i18n::text(locale, *text),
+                    *english,
+                    "{text:?} in {locale:?}"
+                );
+            }
+            assert_eq!(
+                i18n::format(
+                    locale,
+                    Text::ReportPanelPrivateAttachment,
+                    &[("name", "ACME bracket.f3d")]
+                ),
+                "Private attachment: ACME bracket.f3d (bundle)"
+            );
+            assert_eq!(
+                i18n::format(
+                    locale,
+                    Text::ReportPanelAbout,
+                    &[("name", "ACME bracket.f3d")]
+                ),
+                "About ACME bracket.f3d"
+            );
+        }
+    }
+
+    #[test]
+    fn the_english_kept_for_outside_tests_matches_the_catalog() {
+        for (constant, text) in [
+            (QUESTION, Text::ReportPanelQuestion),
+            (DM_DONE_DRAG, Text::ReportPanelDmDoneDrag),
+            (MORE, Text::ReportPanelMore),
+            (CLOUD_REPORT_BUTTON, Text::ReportPanelCloudReport),
+            (CLOUD_REPORT_WAIT, Text::ReportPanelCloudReportWait),
+        ] {
+            assert_eq!(constant, i18n::text(Locale::En, text));
+        }
     }
 }

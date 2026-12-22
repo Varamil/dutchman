@@ -15,7 +15,7 @@ choices from the preset. `--no-sketches` removes reference sketches, including t
 kept beside an imported shape or after a blocked history; sketches needed to replay
 retained history stay. `--no-joints` omits assembly joints and restores the source's
 stored placements. An Info line under `joints` records that choice.
-FreeCAD output (`--to freecad` or `--to fcstd`) honours the history choice only;
+FreeCAD output (`--to freecad` or `--to fcstd`) honors the history choice only;
 the sketch and joint choices do not control that writer.
 
 ```sh
@@ -36,20 +36,20 @@ part files are not pre-read. Unknown formats, unreadable metadata, ZIP directori
 
 ## Memory and time model
 
-Fusion, Inventor parts and SolidWorks parts have three separately measured costs:
+Fusion, Inventor parts, and SolidWorks parts have three separately measured costs:
 reading through native decode, conversion after decode, and checking. Conversion includes
-validation, visibility filtering, component extraction, mapping and writing. The read
+validation, visibility filtering, component extraction, mapping, and writing. The read
 figure is its peak; conversion and checking figures are extra memory above the preceding
 peak. Their memory and time add to the total shown in the desktop box and file row.
 History on/off have independent conversion and checking fits. For each stage, history-on
 memory and time use the greater of the history-on and history-off fits: retaining history
 cannot reduce either estimate. Combined models for other formats enforce the same minimum,
 including platform-specific timing. Tiny parts can consequently have equal history-on/off
-memory estimates. Estimates never stop a conversion or change what it keeps: an estimate comes
-from a file's size, which can't reveal the geometry, and can be far off in either direction.
+memory estimates. In the desktop app and CLI, estimates never stop a conversion or change
+what it keeps: an estimate comes from a file's size, which can't reveal the geometry, and can be far off in either direction.
 Memory is measured instead. A running conversion stops with a message when the computer has
 less than 1 GB free while the conversion holds at least 1 GB, including what it started.
-The SolidCraft check stops earlier, under 1.5 GB free, and the design is kept, marked unverified with the reason, so a built design isn't lost to its check. `--no-memory-check` turns that off.
+The SolidCraft check stops earlier, under 1.5 GB free; the built file is still written and verification is marked incomplete with the memory-limit reason. `--no-memory-check` turns that guard off.
 
 macOS compresses and swaps rather than running out, so on a Mac a large design can use far more than the computer's memory and convert slowly with heavy swapping: a 12.5 GB conversion finishes on an 8 GB Mac. A Mac also stops when the system reports critical memory pressure or the boot volume has under 2 GB free, again only when the conversion holds at least 1 GB. Once a design is read, Standard leaves history out if what
 the read really took leaves no room for it, and the other presets stop. Geometry-only conversion also checks its converted shape
@@ -59,7 +59,7 @@ Memory is `fixed MB + content bytes × B/B + member count × MB/member` after co
 MB to bytes. A fitted content plateau, where listed, limits only the variable memory
 cost. It is an empirical estimate, not a ceiling on allocations. Time is `fixed seconds +
 content MiB × s/MiB + member count × s/member`. All coefficients live in `COEFFICIENTS`
-in `crates/dutchman/src/choices.rs`. Decimal MB/GB are used for memory; MiB is 1,048,576
+in `crates/dutchman-core/src/estimate.rs`. Decimal MB/GB are used for memory; MiB is 1,048,576
 bytes. Fractional phase times add before `seconds` rounds up. Desktop labels instead add
 the displayed stage durations, preserving sub-minute bounds (see [the desktop guide](desktop.md)).
 
@@ -89,8 +89,8 @@ the displayed stage durations, preserving sub-minute bounds (see [the desktop gu
 ## Calibration and misses
 
 The current shared-index main build was measured on six public Fusion assemblies
-(Voron V1.8, Voron V2.4, Cascade, v02, RailCore and Trident) and five smaller public or
-synthetic Fusion, Inventor and SolidWorks parts. The 44 successful observations pair
+(Voron V1.8, Voron V2.4, Cascade, v02, RailCore, and Trident) and five smaller public or
+synthetic Fusion, Inventor, and SolidWorks parts. The 44 successful observations pair
 Full with checking on/off and Standard without history with checking on/off. Runs used
 Linux, four requested workers, SolidCraft 0.30.1, the default 120-second per-check timeout,
 `nice -n 10`, and a 24 GiB per-process address-space limit, one conversion at a time.
@@ -133,12 +133,12 @@ peak memory, not each individual stage. Inventor and SolidWorks use a ±100% heu
 outside their measured small-file floors; FreeCAD keeps ±50%. These are not guarantees
 for unseen designs. Checking depends on the geometry and applicable history, which ZIP
 sizes cannot reveal. Time bands remain uncalibrated (`time_band: null`), so longer times
-read as rough. Other platforms, worker counts and timeout settings have no fresh timing
+read as rough. Other platforms, worker counts, and timeout settings have no fresh timing
 calibration. The old multipart serial-fraction speedup is not reused after the performance
 change; changing threads does not invent a measured speedup. Actual worker limits and
 buffer budgets are unchanged.
 
-`peak_bytes`, `seconds`, `seconds_exact`, `band`, `memory_band` and `time_band` keep their
+`peak_bytes`, `seconds`, `seconds_exact`, `band`, `memory_band`, and `time_band` keep their
 existing JSON fields. No split fields are added. The estimator never runs SolidCraft or
 decodes a design. Version discovery before conversion can still run with `--no-verify`;
 a possible probe timeout is not normal conversion work.
@@ -187,8 +187,8 @@ estimate above free memory compares conversion-only memory with free memory.
 The runtime guard uses the same calibrated extra check figure shown by the desktop. It
 does not multiply the memory already held by the decoded model. Free memory is measured
 after reading and checked again before replay. If the allowance will not fit, checking
-is skipped, the original shape remains visible, and retained history stays unverified.
-The report says `History check skipped: needs about N GB, M GB free`. Unknown metadata or
+ends without changing the built design. Verification is incomplete, so memory pressure
+cannot select a different written history. The report includes `History check skipped: needs about N GB, M GB free`. Unknown metadata or
 memory measurements allow checking. These figures are estimates, not reservations;
 simultaneous work can change what is free.
 
@@ -207,4 +207,7 @@ geometry copy. Checking adds its own allowance as described above.
 
 `--no-verify` keeps checking off. `--no-memory-check` forces requested checking even if
 memory is low. Desktop Advanced offers the same override as **Convert and check history
-even if memory is low**. CLI, desktop, web conversions and MCP use the same policy.
+even if memory is low**. CLI, desktop, web conversions, and MCP use the same policy.
+
+The SolidCraft plugin uses the same measured costs to refuse designs above its fixed
+memory or time budget before native decoding. See [plugin limits](plugin.md).

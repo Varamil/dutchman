@@ -31,7 +31,7 @@ use crate::verify::{Replay, ReplayedEdge, ReplayedFace};
 /// Most faces one profile may select, and edges all of them may have.
 const FACES: usize = 64;
 const EDGES: usize = 4096;
-/// How far apart, in millimetres, two positions may be and still be the same.
+/// How far apart, in millimeters, two positions may be and still be the same.
 const NEAR: f64 = crate::tolerances::FACE_POSITION_MM;
 /// How far from square or parallel two unit directions may be.
 const ANGLE: f64 = crate::tolerances::FACE_DIRECTION;
@@ -96,6 +96,7 @@ impl Edge {
 /// The boundary of one selected face.
 #[derive(Clone, Debug)]
 struct Boundary {
+    source_id: Option<String>,
     edges: Vec<Edge>,
     /// The area of the face: its loops with holes taken away.
     area: f64,
@@ -114,17 +115,40 @@ pub(crate) struct Proof {
     /// A hole entry instead of a generated profile sketch: its provisional drilling
     /// direction and whether the source gave that direction a sign.
     entry: Option<(V3, bool)>,
+    placements: Vec<V3>,
+    cylindrical_terminal: bool,
+    /// Face transforms keep their original refusal if proof fails and need no profile sketch.
+    pub(crate) transform_refusal: Option<&'static str>,
+    /// Through-next needs a bijection with every face of the replayed input.
+    input_faces: Vec<Proof>,
 }
 
 /// Maps the faces `value` selects (a `historical_faces` profile) of `feature` to a sketch of
 /// their boundary, left in `ctx` for the history, and returns its key in `ctx.sketches` and
 /// the profile selection.
+///
+/// `section` is the position of a loft section the faces are, when they are one: such a section
+/// is one face with one outer loop (a loft section with several loops, or a hole, is not
+/// proven), and its sketch is kept apart from the other sections' of the same feature.
 pub(super) fn map(
     feature: &Value,
     value: &Value,
     ctx: &mut Context,
+    section: Option<usize>,
 ) -> Result<(String, Value), String> {
     let mut faces = boundaries(feature, value, ctx)?;
+    if section.is_some() {
+        let [face] = faces.as_slice() else {
+            return Err("a loft section of several faces is not mapped yet".to_owned());
+        };
+        if loops(&face.edges)?.len() != 1 {
+            return Err(
+                "a loft section that is a face with a hole is not mapped yet: whether the \
+                 inner loop is a hole in the lofted shape is not known"
+                    .to_owned(),
+            );
+        }
+    }
     let points: Vec<V3> = faces
         .iter()
         .flat_map(|face| &face.edges)
@@ -157,11 +181,16 @@ pub(super) fn map(
         y,
         faces,
         entry: None,
+        placements: Vec::new(),
+        cylindrical_terminal: false,
+        transform_refusal: None,
+        input_faces: Vec::new(),
     };
     let (sketch, mapped) = proof.sketch(false)?;
     let key = format!(
-        "historical-face:{}",
-        feature.get("id").and_then(Value::as_str).unwrap_or("?")
+        "historical-face:{}{}",
+        feature.get("id").and_then(Value::as_str).unwrap_or("?"),
+        section.map_or(String::new(), |section| format!(":{section}"))
     );
     ctx.sketches.insert(key.clone(), mapped);
     ctx.extra.push(sketch);
@@ -171,6 +200,9 @@ pub(super) fn map(
         subject: String::new(),
         edges: Vec::new(),
         angle_chamfer: false,
+        curvature: false,
+        square_faces: false,
+        unequal: None,
         face: Some(proof),
         extra: None,
         trimmed: false,
@@ -243,6 +275,42 @@ impl Proof {
     }
 }
 
+/// The least and greatest of `at` over the boundary of the face mapped last by [`map`] (every
+/// sampled end and midpoint of its edges, and the whole carrier disk of a full circle). `at`
+/// must measure along a unit direction, as the circle's bound adds its radius to it.
+pub(super) fn bounds_by(ctx: &Context, at: impl Fn(V3) -> f64) -> Option<(f64, f64)> {
+    let proof = ctx.blends.last()?.face.as_ref()?;
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    let mut take = |value: f64| {
+        low = low.min(value);
+        high = high.max(value);
+    };
+    for edge in proof.faces.iter().flat_map(|face| &face.edges) {
+        match edge {
+            Edge::Line { start, end } => {
+                take(at(*start));
+                take(at(*end));
+            }
+            Edge::Arc {
+                start, mid, end, ..
+            } => {
+                take(at(*start));
+                take(at(*mid));
+                take(at(*end));
+            }
+            Edge::Circle { center, radius, .. } => {
+                // The carrier disk bounds a circle, whatever its direction.
+                for sign in [-1.0, 1.0] {
+                    let probe = at(*center) + sign * radius;
+                    take(probe);
+                }
+            }
+        }
+    }
+    (low.is_finite() && high.is_finite()).then_some((low, high))
+}
+
 /// One point on each face `value` selects, from the boundary samples of its input topology:
 /// inside a planar face (clear of its edges and its holes), on the middle of a cylindrical one.
 /// Faces of any other surface, and boundaries that are not lines, arcs and circles, are refused.
@@ -261,6 +329,91 @@ pub(super) fn planar_points(
     ctx: &Context,
 ) -> Result<Vec<V3>, String> {
     points_on(feature, value, ctx, true)
+}
+
+/// Preserve the planar pick, or pick one whole periodic cylinder. A full cylinder's
+/// two rims prove its carrier without an artificial parameter seam in the source.
+pub(super) fn transform_points(
+    feature: &Value,
+    value: &Value,
+    ctx: &Context,
+) -> Result<Vec<V3>, String> {
+    if let Ok(points) = planar_points(feature, value, ctx) {
+        return Ok(points);
+    }
+    let faces = boundaries(feature, value, ctx)?;
+    let [face] = faces.as_slice() else {
+        return Err("transforming several faces is not supported yet".into());
+    };
+    let cylinder = cylinder_carrier(face, false)?;
+    if !cylinder.curved.iter().all(|c| c.3) {
+        return Err("transforming part of a cylinder is not supported yet".into());
+    }
+    Ok(vec![cylinder_pick(cylinder)?])
+}
+
+/// Queue a complete-boundary replay proof for a single planar or whole cylindrical face edit.
+pub(super) fn transform_proof(
+    feature: &Value,
+    value: &Value,
+    ctx: &mut Context,
+    refusal: &'static str,
+) -> Result<(), String> {
+    let mut faces = boundaries(feature, value, ctx)?;
+    let [face] = faces.as_mut_slice() else {
+        return Err("transforming several faces is not supported yet".into());
+    };
+    let (origin, normal, cylindrical) = match plane(std::slice::from_ref(face), &samples(face)) {
+        Ok((origin, normal)) => (origin, normal, false),
+        Err(_) => {
+            let cylinder = cylinder_carrier(face, false)?;
+            if !cylinder.curved.iter().all(|c| c.3) {
+                return Err("transforming part of a cylinder is not supported yet".into());
+            }
+            let center = cylinder.origin;
+            let axis = cylinder.axis;
+            let area = std::f64::consts::TAU * cylinder.radius * (cylinder.high - cylinder.low);
+            let origin = cylinder_pick(cylinder)?;
+            let delta = sub(origin, center);
+            let normal = unit(sub(delta, scale(axis, dot(delta, axis))))
+                .ok_or("its cylindrical face has no radial direction")?;
+            face.area = area;
+            (origin, normal, true)
+        }
+    };
+    let helper = if normal[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let x = unit(cross(helper, normal)).ok_or("its face has no plane")?;
+    let y = cross(normal, x);
+    if !cylindrical {
+        face.area = area(face, origin, x, y)?;
+    }
+    ctx.blends.push(
+        EntryFace {
+            point: origin,
+            normal,
+            rings: Vec::new(),
+            sagitta: 0.0,
+            proof: Proof {
+                sketch: 0,
+                name: String::new(),
+                origin,
+                x,
+                y,
+                faces,
+                entry: None,
+                placements: Vec::new(),
+                cylindrical_terminal: cylindrical,
+                transform_refusal: Some(refusal),
+                input_faces: Vec::new(),
+            },
+        }
+        .existing(),
+    );
+    Ok(())
 }
 
 fn points_on(
@@ -282,7 +435,11 @@ fn points_on(
         let [face] = faces.as_slice() else {
             return Err(BAD.to_owned());
         };
-        points.push(point_in(face, planar_only)?);
+        points.push(point_in(
+            face,
+            planar_only,
+            planar_only && ctx.target_version >= crate::SolidCraftVersion::V0_45_0,
+        )?);
     }
     Ok(points)
 }
@@ -338,6 +495,203 @@ pub(super) fn planar_face(
     let (origin, normal) = plane(std::slice::from_ref(face), &samples(face))
         .map_err(|_| "an extrude face that is not planar is not supported yet".to_owned())?;
     Ok((planar_point(face, origin, normal)?, normal))
+}
+
+/// Reduce a target set only when all sampled profile rays first hit one planar face.
+/// The caller must also demand a matching source result after replay.
+pub(super) fn sweep_target(
+    feature: &Value,
+    value: &Value,
+    ctx: &Context,
+    origins: &[V3],
+    travel: V3,
+    complete_input: bool,
+) -> Result<(Value, EntryFace), String> {
+    const STOP: &str = "a to-shape sweep ending on multiple faces, or without a unique first target face, is not supported yet";
+    let ids = value
+        .get("faces")
+        .and_then(Value::as_array)
+        .filter(|v| v.len() <= FACES)
+        .ok_or(STOP)?;
+    let mut candidates = Vec::new();
+    for id in ids {
+        let one =
+            json!({"state": value.get("state"), "faces": [id], "native": value.get("native")});
+        let face = entry_face(feature, &one, ctx, true)?.ok_or(STOP)?;
+        candidates.push((one, face));
+    }
+    let mut chosen = None;
+    let mut distance: Option<f64> = None;
+    for &origin in origins {
+        let mut first: Option<(usize, f64)> = None;
+        for (index, (_, face)) in candidates.iter().enumerate() {
+            let along = dot(face.normal, travel);
+            if along.abs() <= ANGLE {
+                continue;
+            }
+            let t = dot(sub(face.point, origin), face.normal) / along;
+            if !t.is_finite() || t <= NEAR {
+                continue;
+            }
+            let hit = add(origin, scale(travel, t));
+            let d = sub(hit, face.proof.origin);
+            let p = [dot(d, face.proof.x), dot(d, face.proof.y)];
+            let boundary = face.sagitta == 0.0
+                && face.rings.iter().any(|ring| {
+                    (0..ring.len()).any(|i| match (ring.get(i), ring.get((i + 1) % ring.len())) {
+                        (Some(a), Some(b)) => segment_distance(p, *a, *b) <= NEAR,
+                        _ => false,
+                    })
+                });
+            if !face.contains(hit) && !boundary {
+                continue;
+            }
+            if let Some((_, old)) = first {
+                if (t - old).abs() <= NEAR {
+                    return Err(STOP.to_owned());
+                }
+                if t > old {
+                    continue;
+                }
+            }
+            first = Some((index, t));
+        }
+        let (index, t) = first.ok_or(STOP)?;
+        if chosen.is_some_and(|old| old != index)
+            || distance.is_some_and(|old| (old - t).abs() > NEAR)
+        {
+            return Err(STOP.to_owned());
+        }
+        chosen.get_or_insert(index);
+        // Compare every ray to the first hit, so small adjacent differences
+        // cannot accumulate into a slanted termination across a dense profile.
+        distance.get_or_insert(t);
+    }
+    let index = chosen.ok_or(STOP)?;
+    if complete_input {
+        next_coverage(&candidates, index, origins, travel, distance.ok_or(STOP)?)?;
+    }
+    let input_faces = if complete_input {
+        candidates
+            .iter()
+            .map(|(_, face)| face.proof.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (value, mut face) = candidates.into_iter().nth(index).ok_or(STOP)?;
+    face.proof.input_faces = input_faces;
+    Ok((value, face))
+}
+
+/// Prove the entire enclosed profile, including its interior, reaches this one
+/// convex end first. Disjoint bounds can exclude other faces; overlapping bounds
+/// remain a refusal, even if a boolean result could hide the extra sweep.
+fn next_coverage(
+    candidates: &[(Value, EntryFace)],
+    index: usize,
+    origins: &[V3],
+    travel: V3,
+    distance: f64,
+) -> Result<(), String> {
+    const STOP: &str = "through-next extrude is not supported yet without complete profile coverage by one convex planar end and no earlier input face";
+    let (_, target) = candidates.get(index).ok_or(STOP)?;
+    let [ring] = target.rings.as_slice() else {
+        return Err(STOP.to_owned());
+    };
+    if ring.len() < 3
+        || ring.len() > 256
+        || dot(target.normal, travel).abs() < 1.0 - ANGLE
+        || target
+            .proof
+            .faces
+            .iter()
+            .flat_map(|face| &face.edges)
+            .any(|edge| !matches!(edge, Edge::Line { .. }))
+    {
+        return Err(STOP.to_owned());
+    }
+    let origin = *origins.first().ok_or(STOP)?;
+    let axes = [target.proof.x, target.proof.y, travel];
+    let project = |point: V3| axes.map(|axis| dot(sub(point, origin), axis));
+    let empty = || [(f64::INFINITY, f64::NEG_INFINITY); 3];
+    let include = |bounds: &mut [(f64, f64); 3], point: V3, radius: f64| -> Result<(), String> {
+        for ((low, high), value) in bounds.iter_mut().zip(project(point)) {
+            let (a, b) = (value - radius, value + radius);
+            if !a.is_finite() || !b.is_finite() {
+                return Err(STOP.to_owned());
+            }
+            *low = low.min(a);
+            *high = high.max(b);
+        }
+        Ok(())
+    };
+    let mut enclosure = empty();
+    for &point in origins {
+        include(&mut enclosure, point, 0.0)?;
+    }
+    let [u, v, w] = enclosure;
+    if u.1 - u.0 <= NEAR || v.1 - v.0 <= NEAR || w.0.abs().max(w.1.abs()) > NEAR {
+        return Err(STOP.to_owned());
+    }
+    let corners = [[u.0, v.0], [u.1, v.0], [u.1, v.1], [u.0, v.1]].map(|[u, v]| {
+        let world = add(
+            add(
+                add(origin, scale(target.proof.x, u)),
+                scale(target.proof.y, v),
+            ),
+            scale(travel, distance),
+        );
+        let delta = sub(world, target.proof.origin);
+        [dot(delta, target.proof.x), dot(delta, target.proof.y)]
+    });
+    let edges = || {
+        ring.iter()
+            .zip(ring.iter().cycle().skip(1))
+            .take(ring.len())
+    };
+    let signed = edges().map(|(&[a, b], &[c, d])| a * d - c * b).sum::<f64>();
+    if !signed.is_finite() || signed.abs() <= NEAR * NEAR {
+        return Err(STOP.to_owned());
+    }
+    for (&[a, b], &[c, d]) in edges() {
+        let (du, dv) = (c - a, d - b);
+        let slack = NEAR * du.hypot(dv);
+        for &[u, v] in ring.iter().chain(&corners) {
+            if signed.signum() * (du * (v - b) - dv * (u - a)) < -slack {
+                return Err(STOP.to_owned());
+            }
+        }
+    }
+    for (other, (_, face)) in candidates.iter().enumerate() {
+        if other == index || dot(face.normal, travel).abs() <= ANGLE {
+            continue;
+        }
+        let mut bounds = empty();
+        for edge in face.proof.faces.iter().flat_map(|face| &face.edges) {
+            match edge {
+                Edge::Line { start, end } => {
+                    include(&mut bounds, *start, 0.0)?;
+                    include(&mut bounds, *end, 0.0)?;
+                }
+                Edge::Arc { center, radius, .. } | Edge::Circle { center, radius, .. } => {
+                    // A ball encloses the whole carrier, regardless of trim or axis.
+                    include(&mut bounds, *center, radius * (1.0 + ANGLE) + NEAR)?;
+                }
+            }
+        }
+        let [other_u, other_v, other_w] = bounds;
+        if other_u.1 >= u.0 - NEAR
+            && other_u.0 <= u.1 + NEAR
+            && other_v.1 >= v.0 - NEAR
+            && other_v.0 <= v.1 + NEAR
+            && other_w.1 > NEAR
+            && other_w.0 < distance - NEAR
+        {
+            return Err(STOP.to_owned());
+        }
+    }
+    Ok(())
 }
 
 /// The plane of one historical entry face, without requiring a separate interior
@@ -413,14 +767,37 @@ impl EntryFace {
             })
     }
 
+    pub(super) fn pending_at(
+        mut self,
+        direction: V3,
+        fixed: bool,
+        point: V3,
+    ) -> super::blend::Pending {
+        self.proof.placements.push(point);
+        self.pending(direction, fixed)
+    }
+
     pub(super) fn pending(mut self, direction: V3, fixed: bool) -> super::blend::Pending {
         self.proof.entry = Some((direction, fixed));
+        self.into_pending()
+    }
+
+    /// A proof that exactly this bounded face exists before the feature, for a face the
+    /// hole ends at: it never changes the hole's direction.
+    pub(super) fn existing(self) -> super::blend::Pending {
+        self.into_pending()
+    }
+
+    fn into_pending(self) -> super::blend::Pending {
         super::blend::Pending {
             feature: 0,
             outcome: 0,
             subject: String::new(),
             edges: Vec::new(),
             angle_chamfer: false,
+            curvature: false,
+            square_faces: false,
+            unequal: None,
             face: Some(self.proof),
             extra: None,
             trimmed: false,
@@ -436,16 +813,36 @@ pub(super) fn curved_hole_face(
     value: &Value,
     ctx: &Context,
 ) -> Result<Option<EntryFace>, String> {
+    entry_face(feature, value, ctx, false)
+}
+
+/// A straight-edged entry face no earlier cap accounts for, such as an extrusion's side
+/// wall or a cap with another feature in between: replay proves it exists instead.
+pub(super) fn replayed_hole_face(
+    feature: &Value,
+    value: &Value,
+    ctx: &Context,
+) -> Result<Option<EntryFace>, String> {
+    entry_face(feature, value, ctx, true)
+}
+
+fn entry_face(
+    feature: &Value,
+    value: &Value,
+    ctx: &Context,
+    terminal: bool,
+) -> Result<Option<EntryFace>, String> {
     let mut faces = boundaries(feature, value, ctx)?;
     let [face] = faces.as_mut_slice() else {
         return Err("a selection without exactly one face is not supported yet".to_owned());
     };
     let (origin, normal) = plane(std::slice::from_ref(face), &samples(face))
         .map_err(|_| "a hole entry face that is not planar is not supported yet".to_owned())?;
-    if face
-        .edges
-        .iter()
-        .all(|edge| matches!(edge, Edge::Line { .. }))
+    if !terminal
+        && face
+            .edges
+            .iter()
+            .all(|edge| matches!(edge, Edge::Line { .. }))
         && loops(&face.edges)?.len() == 1
     {
         return Ok(None);
@@ -498,6 +895,10 @@ pub(super) fn curved_hole_face(
             y,
             faces,
             entry: None,
+            placements: Vec::new(),
+            cylindrical_terminal: false,
+            transform_refusal: None,
+            input_faces: Vec::new(),
         },
     }))
 }
@@ -537,7 +938,7 @@ fn samples(face: &Boundary) -> Vec<V3> {
 }
 
 /// A point on one face: planar when its boundary is flat, else the cylinder it is part of.
-fn point_in(face: &Boundary, planar_only: bool) -> Result<V3, String> {
+fn point_in(face: &Boundary, planar_only: bool, deep: bool) -> Result<V3, String> {
     let samples: Vec<V3> = face
         .edges
         .iter()
@@ -551,16 +952,28 @@ fn point_in(face: &Boundary, planar_only: bool) -> Result<V3, String> {
         })
         .collect();
     match plane(std::slice::from_ref(face), &samples) {
-        Ok((origin, normal)) => planar_point(face, origin, normal),
+        Ok((origin, normal)) => planar_point_with_clearance(face, origin, normal, deep),
         Err(_) if planar_only => Err("a face that is not planar cannot be moved yet".to_owned()),
         Err(_) => cylinder_point(face),
     }
 }
 
-/// The point of a planar face farthest from its boundary among the centres of the triangles
+/// The point of a planar face farthest from its boundary among the centers of the triangles
 /// its outline corners make that lie inside it, holes left out. If those all land in holes,
 /// try interval midpoints on bounded scan lines through the same loops.
 fn planar_point(face: &Boundary, origin: V3, normal: V3) -> Result<V3, String> {
+    planar_point_with_clearance(face, origin, normal, false)
+}
+
+/// Offset faces compare scan-line candidates even when a corner triangle fits.
+/// On circular trims those triangles hug the rim; subtract the maximum chord
+/// error from every candidate's clearance to prove room from the exact curves.
+fn planar_point_with_clearance(
+    face: &Boundary,
+    origin: V3,
+    normal: V3,
+    deep: bool,
+) -> Result<V3, String> {
     let helper = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
         .into_iter()
         .min_by(|a, b| dot(*a, normal).abs().total_cmp(&dot(*b, normal).abs()))
@@ -584,6 +997,18 @@ fn planar_point(face: &Boundary, origin: V3, normal: V3) -> Result<V3, String> {
             .fold(f64::INFINITY, f64::min)
     };
     let mut best: Option<([f64; 2], f64)> = None;
+    let chord_error = face.edges.iter().fold(0.0_f64, |error, edge| {
+        let sagitta = match edge {
+            Edge::Line { .. } => 0.0,
+            Edge::Arc { radius, .. } => {
+                radius * (1.0 - (edge_sweep(edge).abs() / f64::from(ARC_STEPS) / 2.0).cos())
+            }
+            Edge::Circle { radius, .. } => {
+                radius * (1.0 - (TAU / f64::from(CIRCLE_STEPS) / 2.0).cos())
+            }
+        };
+        error.max(sagitta)
+    });
     for ring in &rings {
         let n = ring.len();
         for i in 0..n {
@@ -598,37 +1023,26 @@ fn planar_point(face: &Boundary, origin: V3, normal: V3) -> Result<V3, String> {
             if !inside_face(centre) {
                 continue;
             }
-            let room = clearance(centre);
+            let room = clearance(centre) - if deep { chord_error } else { 0.0 };
             if room > 1e-3 && best.is_none_or(|(_, most)| room > most) {
                 best = Some((centre, room));
             }
         }
     }
-    if best.is_none() {
+    if deep || best.is_none() {
         // Corner triangles can all land in holes (or the opening of a thin frame).
         // Intersections with every trim ring split a scan line into intervals; their
         // midpoints also find narrow strips that a uniform point grid would miss.
         // Keep the old picks when available, and apply the same containment and
         // clearance proof to every new candidate. Curve chords need extra room:
         // their sagitta bounds the difference from the actual circular boundary.
-        let chord_error = face.edges.iter().fold(0.0_f64, |error, edge| {
-            let sagitta = match edge {
-                Edge::Line { .. } => 0.0,
-                Edge::Arc { radius, .. } => {
-                    radius * (1.0 - (edge_sweep(edge).abs() / f64::from(ARC_STEPS) / 2.0).cos())
-                }
-                Edge::Circle { radius, .. } => {
-                    radius * (1.0 - (TAU / f64::from(CIRCLE_STEPS) / 2.0).cos())
-                }
-            };
-            error.max(sagitta)
-        });
         for centre in scan_candidates(&rings) {
             if !inside_face(centre) {
                 continue;
             }
-            let room = clearance(centre);
-            if room > 1e-3 + chord_error && best.is_none_or(|(_, most)| room > most) {
+            let room = clearance(centre) - if deep { chord_error } else { 0.0 };
+            let minimum = 1e-3 + if deep { 0.0 } else { chord_error };
+            if room > minimum && best.is_none_or(|(_, most)| room > most) {
                 best = Some((centre, room));
             }
         }
@@ -750,14 +1164,14 @@ fn segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
 /// A cylinder rebuilt from the boundary of one face: circles or arcs of one radius about one
 /// axis, joined by straight edges along the axis.
 struct Cylinder {
-    /// The centre of the first curved edge, a point on the axis.
+    /// The center of the first curved edge, a point on the axis.
     origin: V3,
     axis: V3,
     radius: f64,
     /// The extent of the face along the axis, from `origin`.
     low: f64,
     high: f64,
-    /// The curved edges: their centres, their middle (a circle's start), and whether each is a
+    /// The curved edges: their centers, their middle (a circle's start), and whether each is a
     /// whole circle.
     curved: Vec<(V3, f64, V3, bool)>,
 }
@@ -765,6 +1179,10 @@ struct Cylinder {
 const NOT_ROUND: &str = "a face other than a plane or a cylinder is not supported yet";
 
 fn cylinder_of(face: &Boundary) -> Result<Cylinder, String> {
+    cylinder_carrier(face, true)
+}
+
+fn cylinder_carrier(face: &Boundary, require_seam: bool) -> Result<Cylinder, String> {
     let curved: Vec<(V3, f64, V3, bool)> = face
         .edges
         .iter()
@@ -796,7 +1214,7 @@ fn cylinder_of(face: &Boundary) -> Result<Cylinder, String> {
         .iter()
         .filter(|edge| matches!(edge, Edge::Line { .. }))
         .count();
-    if seams == 0
+    if (seams == 0 && (require_seam || !curved.iter().all(|c| c.3)))
         || curved.iter().any(|(center, r, _, _)| {
             (r - radius).abs() > NEAR * radius.max(1.0)
                 || norm(cross(axis, sub(*center, first.0))) > NEAR * radius.max(1.0)
@@ -833,6 +1251,10 @@ fn cylinder_of(face: &Boundary) -> Result<Cylinder, String> {
 /// about one axis, joined by straight edges along the axis. A full cylinder gets the point
 /// opposite its seam, a partial one the middle of its arcs.
 fn cylinder_point(face: &Boundary) -> Result<V3, String> {
+    cylinder_pick(cylinder_of(face)?)
+}
+
+fn cylinder_pick(cylinder: Cylinder) -> Result<V3, String> {
     let Cylinder {
         origin,
         axis,
@@ -840,7 +1262,7 @@ fn cylinder_point(face: &Boundary) -> Result<V3, String> {
         low,
         high,
         curved,
-    } = cylinder_of(face)?;
+    } = cylinder;
     let middle = add(origin, scale(axis, (low + high) / 2.0));
     let radial = |point: V3, center: V3| {
         let d = sub(point, center);
@@ -855,6 +1277,65 @@ fn cylinder_point(face: &Boundary) -> Result<V3, String> {
     };
     let direction = unit(direction).ok_or(NOT_ROUND)?;
     Ok(add(middle, scale(direction, radius)))
+}
+
+/// Planar picks retain their original result, including release-specific refusals.
+pub(super) fn is_cylinder_end(feature: &Value, value: &Value, ctx: &Context) -> bool {
+    let Ok(faces) = boundaries(feature, value, ctx) else {
+        return false;
+    };
+    let [face] = faces.as_slice() else {
+        return false;
+    };
+    plane(&faces, &samples(face)).is_err() && cylinder_carrier(face, false).is_ok()
+}
+
+/// A cylindrical terminal face, admitted only after its complete boundary and
+/// carrier are found uniquely in the replay before the extrusion.
+pub(super) fn cylinder_end(
+    feature: &Value,
+    value: &Value,
+    ctx: &mut Context,
+    direction: V3,
+) -> Result<V3, String> {
+    if !crate::VersionGate::CylindricalTerminalFace.supported(ctx.target_version) {
+        return Err("a curved terminal face needs SolidCraft 0.51.2 or newer; not supported yet on this target".to_owned());
+    }
+    let mut faces = boundaries(feature, value, ctx)?;
+    let [face] = faces.as_mut_slice() else {
+        return Err("a selection without exactly one face is not supported yet".to_owned());
+    };
+    let cylinder = cylinder_carrier(face, false)?;
+    if !cylinder.curved.iter().any(|c| c.3) {
+        return Err("an extrude ending at part of a cylinder is not supported yet".to_owned());
+    }
+    let radial = unit(sub(
+        direction,
+        scale(cylinder.axis, dot(direction, cylinder.axis)),
+    ))
+    .ok_or("an extrude along its terminal cylinder axis is not supported yet")?;
+    let point = add(
+        add(
+            cylinder.origin,
+            scale(cylinder.axis, (cylinder.low + cylinder.high) / 2.0),
+        ),
+        scale(radial, cylinder.radius),
+    );
+    face.area = 2.0 * std::f64::consts::PI * cylinder.radius * (cylinder.high - cylinder.low);
+    ctx.terminal_faces.push(Proof {
+        sketch: 0,
+        name: String::new(),
+        origin: point,
+        x: [1.0, 0.0, 0.0],
+        y: [0.0, 1.0, 0.0],
+        faces,
+        entry: None,
+        placements: Vec::new(),
+        cylindrical_terminal: true,
+        transform_refusal: None,
+        input_faces: Vec::new(),
+    });
+    Ok(point)
 }
 
 /// The one whole cylinder `value` selects: a point on its axis, the axis direction, its radius
@@ -952,7 +1433,11 @@ fn boundaries(feature: &Value, value: &Value, ctx: &Context) -> Result<Vec<Bound
         if total > EDGES {
             return Err("its faces have more boundary edges than the face limit".to_owned());
         }
-        faces.push(Boundary { edges, area: 0.0 });
+        faces.push(Boundary {
+            source_id: id.as_str().map(str::to_owned),
+            edges,
+            area: 0.0,
+        });
     }
     Ok(faces)
 }
@@ -1063,20 +1548,35 @@ fn plane(faces: &[Boundary], points: &[V3]) -> Result<(V3, V3), String> {
     }
     .ok_or("its face boundary does not span a plane")?;
     let flat = NEAR * size;
-    if points
+    let off = points
         .iter()
-        .any(|p| dot(sub(*p, origin), normal).abs() > flat)
-        || faces
-            .iter()
-            .flat_map(|face| &face.edges)
-            .any(|edge| match edge {
-                Edge::Arc { axis, .. } | Edge::Circle { axis, .. } => {
-                    norm(cross(*axis, normal)) > ANGLE
-                }
-                Edge::Line { .. } => false,
-            })
+        .map(|p| dot(sub(*p, origin), normal).abs())
+        .fold(0.0, f64::max);
+    if off > flat {
+        // Say how far off, so a curved face (a cylinder wall has a boundary circle at each
+        // end, in two planes) is told apart from a boundary only a rounding error off.
+        return Err(format!(
+            "its face boundary is not planar: its edges lie up to {off:.4} mm off the plane \
+             through the first three (tolerance {flat:.5} mm), as on the wall of a cylinder \
+             or another curved face; only a flat face can be sketched"
+        ));
+    }
+    if faces
+        .iter()
+        .flat_map(|face| &face.edges)
+        .any(|edge| match edge {
+            Edge::Arc { axis, .. } | Edge::Circle { axis, .. } => {
+                norm(cross(*axis, normal)) > ANGLE
+            }
+            Edge::Line { .. } => false,
+        })
     {
-        return Err("its face boundary is not planar".to_owned());
+        return Err(
+            "its face boundary is not planar: its circles and arcs are not square to one \
+             plane (the two end circles of a cylinder wall face opposite ways), so it is a \
+             curved face; only a flat face can be sketched"
+                .to_owned(),
+        );
     }
     Ok((origin, normal))
 }
@@ -1228,12 +1728,67 @@ fn inside(polygon: &[[f64; 2]], p: [f64; 2]) -> bool {
 
 /// Finds each mapped face among the faces SolidCraft rebuilt before the extrude, and says
 /// whether the sketch has to be mirrored to run along their outward normal.
-pub(crate) fn prove(proof: &Proof, replay: &Replay) -> Result<bool, String> {
+#[cfg(test)]
+fn prove(proof: &Proof, replay: &Replay) -> Result<bool, String> {
+    prove_for_outcome(proof, replay, None)
+}
+
+/// Attach unresolved source picks to the report without changing the refusal text.
+pub(crate) fn prove_for_outcome(
+    proof: &Proof,
+    replay: &Replay,
+    outcome: Option<&mut dutchman_core::FeatureOutcome>,
+) -> Result<bool, String> {
+    let mut selected = Vec::new();
+    let result = prove_covered(proof, replay, &mut selected);
+    if let Some(outcome) = outcome {
+        outcome.selected_face_ids = selected;
+    }
+    result
+}
+
+fn prove_covered(
+    proof: &Proof,
+    replay: &Replay,
+    selected: &mut Vec<String>,
+) -> Result<bool, String> {
+    if !proof.input_faces.is_empty() {
+        const INCOMPLETE: &str = "through-next needs complete input face coverage: the stored faces do not uniquely account for every face rebuilt before it";
+        let count = replay
+            .faces
+            .iter()
+            .try_fold(0usize, |n, faces| n.checked_add(faces.len()))
+            .ok_or(INCOMPLETE)?;
+        if proof.input_faces.len() > FACES || count != proof.input_faces.len() {
+            return Err(INCOMPLETE.to_owned());
+        }
+        let mut used = std::collections::BTreeSet::new();
+        for face in &proof.input_faces {
+            let (_, identities) = prove_selected(face, replay, selected)?;
+            for identity in identities {
+                if !used.insert(identity) {
+                    return Err(INCOMPLETE.to_owned());
+                }
+            }
+        }
+        if used.len() != count {
+            return Err(INCOMPLETE.to_owned());
+        }
+    }
+    prove_selected(proof, replay, selected).map(|(mirrored, _)| mirrored)
+}
+
+fn prove_selected(
+    proof: &Proof,
+    replay: &Replay,
+    selected: &mut Vec<String>,
+) -> Result<(bool, Vec<(usize, usize)>), String> {
     if replay.faces.len() != replay.bodies.len() {
         return Err("SolidCraft's replay of the history before it has no faces".to_owned());
     }
     let normal = unit(cross(proof.x, proof.y)).ok_or("its face has no plane")?;
     let mut sides = Vec::new();
+    let mut identities = Vec::new();
     for face in &proof.faces {
         // SolidCraft measures a face with curved edges from its mesh, a little under the exact
         // area, so those faces are compared to a percent and the edges decide.
@@ -1249,38 +1804,109 @@ pub(crate) fn prove(proof: &Proof, replay: &Replay) -> Result<bool, String> {
         let mut found = Vec::new();
         // The nearest in area of the faces on its plane, for the reason a face is not found.
         let mut nearest: Option<(f64, &ReplayedFace, &[ReplayedEdge])> = None;
-        for ((_, edges), faces) in replay.bodies.iter().zip(&replay.faces) {
-            for candidate in faces {
-                let Some(outward) = candidate.normal.and_then(unit) else {
-                    continue;
+        for (body_index, ((_, edges), faces)) in replay.bodies.iter().zip(&replay.faces).enumerate()
+        {
+            for (face_index, candidate) in faces.iter().enumerate() {
+                let cylindrical = if proof.cylindrical_terminal {
+                    Some(cylinder_carrier(face, false)?)
+                } else {
+                    None
                 };
-                if (dot(outward, normal).abs() - 1.0).abs() > ANGLE
-                    || dot(sub(candidate.point, proof.origin), normal).abs()
-                        > crate::tolerances::FACE_PLANE_MM
-                {
-                    continue;
-                }
+                let outward = if let Some(source) = &cylindrical {
+                    let Some(rebuilt) = candidate.cylinder else {
+                        continue;
+                    };
+                    let delta = sub(rebuilt.origin, source.origin);
+                    if (dot(rebuilt.axis, source.axis).abs() - 1.0).abs() > ANGLE
+                        || (rebuilt.radius - source.radius).abs() > NEAR
+                        || norm(sub(delta, scale(source.axis, dot(delta, source.axis)))) > NEAR
+                    {
+                        continue;
+                    }
+                    normal
+                } else {
+                    let Some(outward) = candidate.normal.and_then(unit) else {
+                        continue;
+                    };
+                    if (dot(outward, normal).abs() - 1.0).abs() > ANGLE
+                        || dot(sub(candidate.point, proof.origin), normal).abs()
+                            > crate::tolerances::FACE_PLANE_MM
+                    {
+                        continue;
+                    }
+                    outward
+                };
                 let off = (candidate.area - face.area).abs();
                 if nearest.is_none_or(|(best, _, _)| off < best) {
                     nearest = Some((off, candidate, edges));
                 }
-                if off > slack * face.area.max(1.0) {
-                    continue;
-                }
+
                 // Its edges are the face's, no more and no fewer.
                 let named: Vec<&ReplayedEdge> = edges
                     .iter()
-                    .filter(|rebuilt| rebuilt.name.split('|').any(|name| name == candidate.name))
+                    .filter(|rebuilt| {
+                        rebuilt.name.split('|').any(|name| name == candidate.name)
+                            || (cylindrical.is_none()
+                                && inherited_side(face, candidate, outward, rebuilt))
+                    })
                     .collect();
-                let bounded = bounds(face, &named);
+                if proof.entry.is_some()
+                    && !proof.placements.is_empty()
+                    && candidate.area >= face.area
+                    && contains_hole_face(proof, face, candidate, &named)
+                {
+                    found.push((dot(outward, normal) < 0.0, (body_index, face_index)));
+                    continue;
+                }
+                if off > slack * face.area.max(1.0) {
+                    continue;
+                }
+                let bounded = if let Some(source) = &cylindrical {
+                    // A whole cylinder has no physical axial boundary. Kernels may
+                    // expose a parameter seam, whose azimuth is arbitrary on replay.
+                    // Prove such edges lie on the same carrier between its two rims.
+                    let physical: Vec<&ReplayedEdge> = named
+                        .iter()
+                        .copied()
+                        .filter(|edge| {
+                            let delta = sub(edge.end, edge.start);
+                            let axial =
+                                norm(cross(delta, source.axis)) <= NEAR && norm(delta) > NEAR;
+                            let on = |p: V3| {
+                                let d = sub(p, source.origin);
+                                let h = dot(d, source.axis);
+                                h >= source.low - NEAR
+                                    && h <= source.high + NEAR
+                                    && (norm(sub(d, scale(source.axis, h))) - source.radius).abs()
+                                        <= NEAR
+                            };
+                            !(source.curved.iter().all(|c| c.3)
+                                && axial
+                                && on(edge.start)
+                                && on(edge.mid)
+                                && on(edge.end))
+                        })
+                        .collect();
+                    let mut rims = face.clone();
+                    rims.edges.retain(|edge| !matches!(edge, Edge::Line { .. }));
+                    bounds(&rims, &physical)
+                } else {
+                    bounds(face, &named)
+                };
                 if bounded {
-                    found.push(dot(outward, normal) < 0.0);
+                    found.push((dot(outward, normal) < 0.0, (body_index, face_index)));
                 }
             }
         }
         match found.as_slice() {
-            [side] => sides.push(*side),
-            [] => return Err(not_found(face, nearest)),
+            [(side, identity)] => {
+                sides.push(*side);
+                identities.push(*identity);
+            }
+            [] => {
+                selected.extend(face.source_id.clone());
+                return Err(not_found(face, nearest));
+            }
             _ => {
                 return Err(
                     "its face matches several faces SolidCraft rebuilds before it".to_owned(),
@@ -1292,14 +1918,96 @@ pub(crate) fn prove(proof: &Proof, replay: &Replay) -> Result<bool, String> {
     if sides.iter().any(|side| *side != mirrored) {
         return Err("its faces do not face the same way".to_owned());
     }
-    Ok(mirrored)
+    Ok((mirrored, identities))
+}
+
+/// Reuse the planar boundary and clearance checks for a merged hole entry.
+/// Only measured circular carriers or proven straight edges describe a rebuilt boundary.
+fn contains_hole_face(
+    proof: &Proof,
+    source: &Boundary,
+    candidate: &ReplayedFace,
+    named: &[&ReplayedEdge],
+) -> bool {
+    let mut edges = Vec::new();
+    if named.is_empty() || named.len() > EDGES {
+        return false;
+    }
+    for rebuilt in named {
+        let edge = if is_straight(rebuilt) {
+            Edge::Line {
+                start: rebuilt.start,
+                end: rebuilt.end,
+            }
+        } else if let Some(circle) = &rebuilt.circle {
+            if circle.whole {
+                Edge::Circle {
+                    start: rebuilt.start,
+                    mid: rebuilt.mid,
+                    center: circle.center,
+                    radius: circle.radius,
+                    axis: circle.axis,
+                }
+            } else {
+                Edge::Arc {
+                    start: rebuilt.start,
+                    mid: rebuilt.mid,
+                    end: rebuilt.end,
+                    center: circle.center,
+                    radius: circle.radius,
+                    axis: circle.axis,
+                }
+            }
+        } else {
+            return false;
+        };
+        edges.push(edge);
+    }
+    let boundary = Boundary {
+        source_id: None,
+        edges,
+        area: candidate.area,
+    };
+    let Some(normal) = unit(cross(proof.x, proof.y)) else {
+        return false;
+    };
+    let Ok(rings) = planar_rings(&boundary, proof.origin, normal, proof.x, proof.y) else {
+        return false;
+    };
+    let sagitta = boundary
+        .edges
+        .iter()
+        .map(|edge| match edge {
+            Edge::Line { .. } => 0.0,
+            Edge::Arc { radius, .. } => {
+                radius * (1.0 - (edge_sweep(edge).abs() / f64::from(ARC_STEPS) / 2.0).cos())
+            }
+            Edge::Circle { radius, .. } => {
+                radius * (1.0 - (TAU / f64::from(CIRCLE_STEPS) / 2.0).cos())
+            }
+        })
+        .fold(0.0, f64::max);
+    let entry = EntryFace {
+        point: proof.origin,
+        normal,
+        proof: proof.clone(),
+        rings,
+        sagitta,
+    };
+    let Ok(source_rings) = planar_rings(source, proof.origin, normal, proof.x, proof.y) else {
+        return false;
+    };
+    proof.placements.iter().all(|p| entry.contains(*p))
+        && source_rings.iter().flatten().all(|&[u, v]| {
+            entry.contains(add(proof.origin, add(scale(proof.x, u), scale(proof.y, v))))
+        })
 }
 
 /// Why a face is not among the rebuilt ones: the face on its plane nearest in area, and how its
 /// edges differ.
 fn not_found(face: &Boundary, nearest: Option<(f64, &ReplayedFace, &[ReplayedEdge])>) -> String {
     let head = format!(
-        "its face ({:.4} mm2, {} boundary edges) is not among the faces SolidCraft rebuilds \
+        "its face ({:.4} mm2, {} source boundary edges before joining collinear lines) is not among the faces SolidCraft rebuilds \
          before it",
         face.area,
         face.edges.len()
@@ -1348,20 +2056,157 @@ fn not_found(face: &Boundary, nearest: Option<(f64, &ReplayedFace, &[ReplayedEdg
         None => "its edges all match".to_owned(),
     };
     format!(
-        "{head}: the nearest face on its plane is {:.4} mm2 with {} edges, and {detail}",
+        "{head}: the nearest face on its plane is {:.4} mm2 with {} rebuilt edges before joining collinear lines, and {detail}",
         candidate.area,
         named.len()
     )
 }
 
+/// Whether a straight rebuilt edge that the candidate's name does not list still bounds it: a
+/// later feature can rename the edges it splits, so a side of the face may carry another name.
+/// Only an edge in the candidate's plane that lies wholly within a joined straight run of the
+/// source outline counts; an edge anywhere else on the plane belongs to another face and is
+/// ignored, and an edge running past the source run keeps the boundaries from matching.
+fn inherited_side(
+    face: &Boundary,
+    candidate: &ReplayedFace,
+    normal: V3,
+    rebuilt: &ReplayedEdge,
+) -> bool {
+    if !is_straight(rebuilt)
+        || unit(normal).is_none()
+        || [rebuilt.start, rebuilt.mid, rebuilt.end]
+            .iter()
+            .any(|p| dot(sub(*p, candidate.point), normal).abs() > crate::tolerances::FACE_PLANE_MM)
+    {
+        return false;
+    }
+    let runs = straight_runs(
+        face.edges
+            .iter()
+            .filter_map(|edge| match edge {
+                Edge::Line { start, end } => Some((*start, *end)),
+                _ => None,
+            })
+            .collect(),
+    );
+    runs.iter().any(|(a, b)| {
+        [rebuilt.start, rebuilt.mid, rebuilt.end]
+            .iter()
+            .all(|p| on_segment(*p, *a, *b))
+    })
+}
+
+/// Whether `p` lies on the segment from `start` to `end`.
+fn on_segment(p: V3, start: V3, end: V3) -> bool {
+    let along = sub(end, start);
+    let t = dot(sub(p, start), along) / dot(along, along);
+    (-1e-6..=1.0 + 1e-6).contains(&t) && norm(sub(p, add(start, scale(along, t)))) <= 1e-4
+}
+
+/// Whether SolidCraft's edge is a straight line: not a measured circle, its midpoint on its
+/// chord between the ends, and no longer than the chord.
+fn is_straight(edge: &ReplayedEdge) -> bool {
+    let chord = sub(edge.end, edge.start);
+    let length = norm(chord);
+    edge.circle.is_none()
+        && length > NEAR
+        && norm(cross(sub(edge.mid, edge.start), chord)) / length <= NEAR
+        && dot(sub(edge.mid, edge.start), sub(edge.end, edge.mid)) >= 0.0
+        && (edge.length - length).abs() <= NEAR
+}
+
+/// Join only endpoint-connected, forward-running pieces of the same straight carrier.
+/// Keep every original endpoint so repeated joins cannot gradually erase a bend.
+fn straight_runs(lines: Vec<(V3, V3)>) -> Vec<(V3, V3)> {
+    let mut runs: Vec<(V3, V3, Vec<V3>)> =
+        lines.into_iter().map(|(a, b)| (a, b, vec![a, b])).collect();
+    loop {
+        let mut join = None;
+        'pairs: for (i, (a, b, points)) in runs.iter().enumerate() {
+            for (j, (c, d, other)) in runs.iter().enumerate().skip(i + 1) {
+                for (start, at, next, end) in [
+                    (*a, *b, *c, *d),
+                    (*a, *b, *d, *c),
+                    (*b, *a, *c, *d),
+                    (*b, *a, *d, *c),
+                ] {
+                    if !close(at, next) || dot(sub(at, start), sub(end, next)) <= 0.0 {
+                        continue;
+                    }
+                    let direction = sub(end, start);
+                    let length = norm(direction);
+                    if length <= NEAR {
+                        continue;
+                    }
+                    let on = |p: &V3| norm(cross(sub(*p, start), direction)) / length <= NEAR;
+                    if points.iter().chain(other).all(on) {
+                        join = Some((i, j, start, end));
+                        break 'pairs;
+                    }
+                }
+            }
+        }
+        let Some((i, j, start, end)) = join else {
+            break;
+        };
+        let (_, _, other) = runs.remove(j);
+        if let Some(run) = runs.get_mut(i) {
+            run.0 = start;
+            run.1 = end;
+            run.2.extend(other);
+        }
+    }
+    runs.into_iter().map(|(a, b, _)| (a, b)).collect()
+}
+
 /// Whether `named`, the edges SolidCraft names for a face, are exactly the face's edges: each
 /// lies along one of them, and together they run its whole length. SolidCraft may split a
 /// circle in two, and measures a curved edge from its mesh: a short arc can come back as a
-/// single chord. So a line is covered by length, and an arc or circle by the turn its pieces
-/// span about its centre.
+/// single chord. Straight runs are joined on both sides before comparing endpoints;
+/// an arc or circle is covered by the turn its pieces span about its center.
 fn bounds(face: &Boundary, named: &[&ReplayedEdge]) -> bool {
-    let mut covered = vec![0.0; face.edges.len()];
+    let source_lines = straight_runs(
+        face.edges
+            .iter()
+            .filter_map(|edge| match edge {
+                Edge::Line { start, end } => Some((*start, *end)),
+                _ => None,
+            })
+            .collect(),
+    );
+    let mut line_pieces = Vec::new();
+    let mut curved = Vec::new();
     for rebuilt in named {
+        if is_straight(rebuilt)
+            && source_lines.iter().any(|(a, b)| {
+                let direction = sub(*b, *a);
+                [rebuilt.start, rebuilt.end]
+                    .iter()
+                    .all(|p| norm(cross(sub(*p, *a), direction)) / norm(direction) <= NEAR)
+            })
+        {
+            line_pieces.push((rebuilt.start, rebuilt.end));
+        } else {
+            curved.push(*rebuilt);
+        }
+    }
+    let rebuilt_lines = straight_runs(line_pieces);
+    if source_lines.len() != rebuilt_lines.len()
+        || source_lines.iter().any(|(a, b)| {
+            rebuilt_lines
+                .iter()
+                .filter(|(c, d)| {
+                    (close(*a, *c) && close(*b, *d)) || (close(*a, *d) && close(*b, *c))
+                })
+                .count()
+                != 1
+        })
+    {
+        return false;
+    }
+    let mut covered = vec![0.0; face.edges.len()];
+    for rebuilt in curved {
         let mut along = face
             .edges
             .iter()
@@ -1382,10 +2227,7 @@ fn bounds(face: &Boundary, named: &[&ReplayedEdge]) -> bool {
         .iter()
         .zip(&covered)
         .all(|(edge, total)| match edge {
-            Edge::Line { .. } => {
-                (total - edge.length()).abs()
-                    <= crate::tolerances::FACE_LINE_COVER * edge.length().max(1.0)
-            }
+            Edge::Line { .. } => *total == 0.0,
             Edge::Arc { .. } => (total - edge_sweep(edge).abs()).abs() <= TURN_SLACK,
             Edge::Circle { .. } => (total - TAU).abs() <= TURN_SLACK,
         })
@@ -1394,7 +2236,7 @@ fn bounds(face: &Boundary, named: &[&ReplayedEdge]) -> bool {
 /// How far apart, in radians, the turn a curved edge's rebuilt pieces span may be from its own.
 const TURN_SLACK: f64 = crate::tolerances::FACE_TURN_RAD;
 
-/// The centre, radius and axis of a curved edge.
+/// The center, radius and axis of a curved edge.
 fn carrier(edge: &Edge) -> Option<(V3, f64, V3)> {
     match edge {
         Edge::Line { .. } => None,
@@ -1413,7 +2255,7 @@ fn carrier(edge: &Edge) -> Option<(V3, f64, V3)> {
     }
 }
 
-/// The turn, about a curved edge's centre, that one rebuilt piece of it spans: from its start
+/// The turn, about a curved edge's center, that one rebuilt piece of it spans: from its start
 /// through its midpoint to its end. A piece that closes on itself spans a whole turn.
 fn piece_turn(edge: &Edge, rebuilt: &ReplayedEdge) -> Option<f64> {
     let (center, _, axis) = carrier(edge)?;
@@ -1428,16 +2270,9 @@ fn piece_turn(edge: &Edge, rebuilt: &ReplayedEdge) -> Option<f64> {
 /// lies between that chord's and the arc's.
 fn lies_on(edge: &Edge, rebuilt: &ReplayedEdge) -> bool {
     match edge {
-        Edge::Line { start, end } => {
-            [rebuilt.start, rebuilt.mid, rebuilt.end]
-                .into_iter()
-                .all(|p| {
-                    let along = sub(*end, *start);
-                    let t = dot(sub(p, *start), along) / dot(along, along);
-                    (-1e-6..=1.0 + 1e-6).contains(&t)
-                        && norm(sub(p, add(*start, scale(along, t)))) <= 1e-4
-                })
-        }
+        Edge::Line { start, end } => [rebuilt.start, rebuilt.mid, rebuilt.end]
+            .into_iter()
+            .all(|p| on_segment(p, *start, *end)),
         Edge::Arc { .. } | Edge::Circle { .. } => {
             let Some((center, radius, axis)) = carrier(edge) else {
                 return false;
@@ -1509,6 +2344,70 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn next_face_coverage_checks_the_profile_interior() {
+        let rectangle = |z: f64, low: f64, high: f64| {
+            let corners = [
+                [low, low, z],
+                [high, low, z],
+                [high, high, z],
+                [low, high, z],
+            ];
+            let edges = corners
+                .iter()
+                .zip(corners.iter().cycle().skip(1))
+                .take(4)
+                .map(|(&start, &end)| Edge::Line { start, end })
+                .collect();
+            EntryFace {
+                point: [(low + high) / 2.0, (low + high) / 2.0, z],
+                normal: [0.0, 0.0, 1.0],
+                rings: vec![vec![[low, low], [high, low], [high, high], [low, high]]],
+                sagitta: 0.0,
+                proof: Proof {
+                    sketch: 0,
+                    name: String::new(),
+                    origin: [0.0, 0.0, z],
+                    x: [1.0, 0.0, 0.0],
+                    y: [0.0, 1.0, 0.0],
+                    faces: vec![Boundary {
+                        edges,
+                        area: (high - low).powi(2),
+                        source_id: None,
+                    }],
+                    entry: None,
+                    placements: Vec::new(),
+                    cylindrical_terminal: false,
+                    transform_refusal: None,
+                    input_faces: Vec::new(),
+                },
+            }
+        };
+        let origins = [
+            [0.0, 0.0, 10.0],
+            [10.0, 0.0, 10.0],
+            [10.0, 10.0, 10.0],
+            [0.0, 10.0, 10.0],
+        ];
+        let travel = [0.0, 0.0, -1.0];
+        let mut faces = vec![
+            (Value::Null, rectangle(8.0, 0.0, 10.0)),
+            (Value::Null, rectangle(0.0, 0.0, 10.0)),
+        ];
+        assert!(next_coverage(&faces, 0, &origins, travel, 2.0).is_ok());
+        // Boundary samples miss this earlier interior patch.
+        faces.push((Value::Null, rectangle(9.0, 3.0, 7.0)));
+        assert!(next_coverage(&faces, 0, &origins, travel, 2.0).is_err());
+        faces.pop();
+        faces.push((Value::Null, rectangle(9.0, 20.0, 22.0)));
+        assert!(next_coverage(&faces, 0, &origins, travel, 2.0).is_ok());
+        faces[0]
+            .1
+            .rings
+            .push(vec![[3.0, 3.0], [7.0, 3.0], [7.0, 7.0], [3.0, 7.0]]);
+        assert!(next_coverage(&faces, 0, &origins, travel, 2.0).is_err());
+    }
+
     fn point(x: f64, y: f64) -> Value {
         json!({"x": x, "y": y, "z": 0.0})
     }
@@ -1520,13 +2419,156 @@ mod tests {
     const FRAME: (V3, V3, V3) = ([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
 
     fn face(edges: Vec<Edge>) -> f64 {
-        let boundary = Boundary { edges, area: 0.0 };
+        let boundary = Boundary {
+            source_id: None,
+            edges,
+            area: 0.0,
+        };
         area(&boundary, FRAME.0, FRAME.1, FRAME.2).unwrap()
     }
 
     fn circle(radius: f64) -> Edge {
         let r = row((radius, 0.0), (-radius, 0.0), (radius, 0.0), (0.0, -1.0));
         edge(&r).unwrap()
+    }
+
+    fn ring(at: V3, radius: f64, axis: V3, side: V3) -> Edge {
+        Edge::Circle {
+            start: add(at, scale(side, radius)),
+            mid: add(at, scale(side, -radius)),
+            center: at,
+            radius,
+            axis,
+        }
+    }
+
+    #[test]
+    fn planar_boundaries_far_from_the_origin_pass() {
+        // A circle on X = 240.80785, a circle of radius 3.933 on Y = -150, and a square
+        // at 600 mm: planar however far from the origin.
+        let x = ring(
+            [240.80785, 60.0, 150.0],
+            1.75,
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        let (_, normal) = plane(
+            &[Boundary {
+                source_id: None,
+                edges: vec![x.clone()],
+                area: 0.0,
+            }],
+            &samples(&Boundary {
+                source_id: None,
+                edges: vec![x],
+                area: 0.0,
+            }),
+        )
+        .unwrap();
+        assert!(normal[0].abs() > 1.0 - 1e-9, "{normal:?}");
+        let y = ring(
+            [140.0, -150.0, 30.0],
+            3.933,
+            [0.0, -1.0, 0.0],
+            [1.0, 0.0, 0.0],
+        );
+        let boundary = Boundary {
+            source_id: None,
+            edges: vec![y],
+            area: 0.0,
+        };
+        let (_, normal) = plane(std::slice::from_ref(&boundary), &samples(&boundary)).unwrap();
+        assert!(normal[1].abs() > 1.0 - 1e-9, "{normal:?}");
+        let corners = [
+            [600.0, 3.0, 1.0],
+            [610.0, 3.0, 1.0],
+            [610.0, 3.0, 9.0],
+            [600.0, 3.0, 9.0],
+        ];
+        let edges = (0..4)
+            .map(|k| Edge::Line {
+                start: corners[k],
+                end: corners[(k + 1) % 4],
+            })
+            .collect();
+        let boundary = Boundary {
+            source_id: None,
+            edges,
+            area: 0.0,
+        };
+        assert!(plane(std::slice::from_ref(&boundary), &samples(&boundary)).is_ok());
+    }
+
+    #[test]
+    fn a_boundary_a_little_off_its_plane_is_still_refused_with_the_distance() {
+        let mut corners = [
+            [0.0, 0.0, 240.0],
+            [10.0, 0.0, 240.0],
+            [10.0, 10.0, 240.0],
+            [0.0, 10.0, 240.0],
+        ];
+        corners[2][2] += 0.01;
+        let edges = (0..4)
+            .map(|k| Edge::Line {
+                start: corners[k],
+                end: corners[(k + 1) % 4],
+            })
+            .collect();
+        let boundary = Boundary {
+            source_id: None,
+            edges,
+            area: 0.0,
+        };
+        let reason = plane(std::slice::from_ref(&boundary), &samples(&boundary)).unwrap_err();
+        assert!(
+            reason.starts_with("its face boundary is not planar: its edges lie up to 0.0"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_cylinder_wall_boundary_is_refused_naming_the_curved_face() {
+        // The two end circles of a 398 mm shaft: planes 398 mm apart.
+        let edges = vec![
+            ring(
+                [140.0, 248.0, 30.0],
+                3.933,
+                [0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0],
+            ),
+            ring(
+                [140.0, -150.0, 30.0],
+                3.933,
+                [0.0, -1.0, 0.0],
+                [1.0, 0.0, 0.0],
+            ),
+        ];
+        let boundary = Boundary {
+            source_id: None,
+            edges,
+            area: 0.0,
+        };
+        let reason = plane(std::slice::from_ref(&boundary), &samples(&boundary)).unwrap_err();
+        assert!(
+            reason.contains("not planar") && reason.contains("cylinder"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn offset_annulus_pick_stays_well_inside_both_exact_rims() {
+        // Concentric synthetic trims. The old corner-triangle candidate is
+        // barely inside the outer rim; the scan intervals reach the ring's middle.
+        let face = Boundary {
+            source_id: None,
+            edges: vec![circle(10.0), circle(4.0)],
+            area: 0.0,
+        };
+        let old = point_in(&face, true, false).unwrap();
+        let p = point_in(&face, true, true).unwrap();
+        assert!(norm(old) > 9.9, "{old:?}");
+        assert!(norm(p) > 6.0 && norm(p) < 8.0, "{p:?}");
+        assert_eq!(p[2], 0.0);
     }
 
     fn entry_from_rows(mut rows: Vec<Value>) -> Result<Option<EntryFace>, String> {
@@ -1588,7 +2630,169 @@ mod tests {
     }
 
     #[test]
-    fn hole_entry_side_comes_from_the_unique_rebuilt_face() {
+    fn a_curved_face_a_hole_ends_at_is_proven_without_a_direction() {
+        // A ring face with a circular outer and inner boundary.
+        let face = entry_from_rows(vec![
+            row((10.0, 0.0), (-10.0, 0.0), (10.0, 0.0), (0.0, 1.0)),
+            row((3.0, 0.0), (-3.0, 0.0), (3.0, 0.0), (0.0, 1.0)),
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(face.contains([6.0, 0.0, 0.0]));
+        assert!(!face.contains([0.0, 0.0, 0.0]));
+        let proof = face.existing().face.unwrap();
+        assert!(proof.entry.is_none());
+        assert_eq!(proof.entry_direction(false).unwrap(), None);
+    }
+
+    #[test]
+    fn a_historical_cylinder_maps_only_as_an_end() {
+        let mut rows: Vec<Value> = [0.0, 8.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, z)| {
+                json!({"edge": format!("edge{i}"), "faces": ["wall"],
+                "start": {"x": 5.0, "y": 0.0, "z": z},
+                "end": {"x": 5.0, "y": 0.0, "z": z},
+                "interior": {"x": -5.0, "y": 0.0, "z": z},
+                "tangent": {"x": 0.0, "y": 1.0, "z": 0.0}})
+            })
+            .collect();
+        rows.push(json!({"edge": "seam", "faces": ["wall"],
+            "start": {"x": 5.0, "y": 0.0, "z": 0.0},
+            "end": {"x": 5.0, "y": 0.0, "z": 8.0},
+            "interior": {"x": 5.0, "y": 0.0, "z": 4.0},
+            "tangent": {"x": 0.0, "y": 0.0, "z": 1.0}}));
+        let model = json!({"feature_input_topologies": [{"id": "state", "input_of": "extrude",
+            "faces": ["wall"], "edge_geometry": rows}]});
+        let feature = json!({"id": "extrude"});
+        let value = json!({"state": "state", "faces": ["wall"]});
+        let selection = json!({"kind": "historical", "value": value});
+        let mut ctx = Context::testing(&model);
+        ctx.target_version = "0.51.2".parse().unwrap();
+        assert!(cylinder_end(&feature, &value, &mut ctx, [1.0, 0.0, 0.0]).is_ok());
+        assert_eq!(ctx.terminal_faces.len(), 1);
+        // Mapping a terminal must not create a blend with placeholder bookkeeping.
+        assert!(ctx.blends.is_empty());
+        let positive = cylinder_end(&feature, &value, &mut ctx, [1.0, 0.0, 0.0]).unwrap();
+        let negative = cylinder_end(&feature, &value, &mut ctx, [-1.0, 0.0, 0.0]).unwrap();
+        assert!(positive[0] > 0.0 && negative[0] < 0.0);
+        assert!(ctx.terminal_faces[0].cylindrical_terminal);
+        // A generator parallel to the cylinder either never meets it or lies on it:
+        // neither case supplies a unique terminal depth. Keep the named loss.
+        for direction in [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]] {
+            let count = ctx.terminal_faces.len();
+            let reason = cylinder_end(&feature, &value, &mut ctx, direction).unwrap_err();
+            assert!(reason.starts_with("an extrude along its terminal cylinder axis"));
+            assert_eq!(ctx.terminal_faces.len(), count);
+            let mut report = dutchman_core::Report::default();
+            super::super::refusal::report(&feature, &reason, &mut report);
+            assert_eq!(
+                report.losses()[0].code.as_deref(),
+                Some("history/terminal-cylinder-axis")
+            );
+        }
+
+        let reason =
+            super::super::faces::pick(&ctx, &feature, Some(&selection), [1.0, 0.0, 0.0], true)
+                .unwrap_err();
+        assert!(reason.contains("not planar") && reason.contains("not supported yet"));
+        assert!(!crate::VersionGate::CylindricalTerminalFace.supported("0.51.1".parse().unwrap()));
+        ctx.target_version = "0.18.2".parse().unwrap();
+        assert!(cylinder_end(&feature, &value, &mut ctx, [1.0, 0.0, 0.0])
+            .unwrap_err()
+            .contains("0.51.2"));
+    }
+
+    #[test]
+    fn cylindrical_terminal_requires_unique_carrier_and_complete_boundary() {
+        let mut edges: Vec<Edge> = [0.0, 8.0]
+            .into_iter()
+            .map(|z| ring([0.0, 0.0, z], 5.0, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]))
+            .collect();
+        edges.push(Edge::Line {
+            start: [5.0, 0.0, 0.0],
+            end: [5.0, 0.0, 8.0],
+        });
+        let area = TAU * 5.0 * 8.0;
+        let proof = Proof {
+            sketch: 0,
+            name: String::new(),
+            origin: [5.0, 0.0, 4.0],
+            x: [1.0, 0.0, 0.0],
+            y: [0.0, 1.0, 0.0],
+            faces: vec![Boundary {
+                source_id: None,
+                edges: edges.clone(),
+                area,
+            }],
+            entry: None,
+            placements: Vec::new(),
+            cylindrical_terminal: true,
+            transform_refusal: None,
+            input_faces: Vec::new(),
+        };
+        let rebuilt = edges
+            .iter()
+            .map(|edge| {
+                let (start, end) = edge.ends();
+                let mid = match edge {
+                    Edge::Circle { mid, .. } => *mid,
+                    _ => scale(add(start, end), 0.5),
+                };
+                ReplayedEdge {
+                    start,
+                    end,
+                    mid,
+                    length: if matches!(edge, Edge::Circle { .. }) {
+                        TAU * 5.0
+                    } else {
+                        8.0
+                    },
+                    name: "wall".to_owned(),
+                    index: None,
+                    circle: None,
+                }
+            })
+            .collect();
+        let wall = ReplayedFace {
+            name: "wall".to_owned(),
+            area,
+            normal: None,
+            cylinder: Some(crate::verify::ReplayedCylinder {
+                origin: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                radius: 5.0,
+            }),
+            point: [5.0, 0.0, 4.0],
+        };
+        let mut replay = Replay {
+            bodies: vec![("Target".to_owned(), rebuilt)],
+            faces: vec![vec![wall]],
+        };
+        assert!(prove(&proof, &replay).is_ok());
+        let mut seamless = proof.clone();
+        seamless.faces[0]
+            .edges
+            .retain(|edge| !matches!(edge, Edge::Line { .. }));
+        assert!(prove(&seamless, &replay).is_ok());
+        assert!(cylinder_of(&seamless.faces[0]).is_err());
+        assert!(cylinder_carrier(&seamless.faces[0], false).is_ok());
+        replay.faces[0][0].cylinder.as_mut().unwrap().radius = 6.0;
+        assert!(prove(&proof, &replay).is_err());
+        replay.faces[0][0].cylinder.as_mut().unwrap().radius = 5.0;
+        let duplicate = replay.faces[0][0].clone();
+        replay.faces[0].push(duplicate);
+        assert!(prove(&proof, &replay).is_err());
+        replay.faces[0].pop();
+        replay.bodies[0].1.remove(0);
+        assert!(prove(&proof, &replay).is_err());
+        // The same cylindrical boundary cannot be admitted as a start plane.
+        assert!(plane(&proof.faces, &samples(&proof.faces[0])).is_err());
+    }
+
+    #[test]
+    fn planar_full_circle_proves_and_hole_entry_uses_the_rebuilt_face() {
         let face = entry_from_rows(vec![row(
             (10.0, 0.0),
             (-10.0, 0.0),
@@ -1611,12 +2815,17 @@ mod tests {
             name: "cap".to_owned(),
             area: std::f64::consts::PI * 100.0,
             normal: Some([0.0, 0.0, 1.0]),
+            cylinder: None,
             point: [0.0; 3],
         };
         let mut replay = Replay {
             bodies: vec![("body".to_owned(), vec![edge])],
             faces: vec![vec![cap]],
         };
+        let mut planar = proof.clone();
+        planar.entry = None;
+        assert!(!planar.cylindrical_terminal);
+        assert!(prove(&planar, &replay).is_ok());
         let mirrored = prove(&proof, &replay).unwrap();
         assert_eq!(
             proof.entry_direction(mirrored).unwrap(),
@@ -1624,10 +2833,66 @@ mod tests {
         );
         proof.entry = Some(([0.0, 0.0, 1.0], true));
         assert!(proof.entry_direction(mirrored).is_err());
-        // Equal area and plane alone are insufficient: the radius/centre must match.
+        // Equal area and plane alone are insufficient: the radius/center must match.
         replay.bodies[0].1[0].start[0] = 9.0;
         assert!(prove(&proof, &replay).is_err());
         replay.bodies[0].1[0].start[0] = 10.0;
+        let duplicate = replay.faces[0][0].clone();
+        replay.faces[0].push(duplicate);
+        assert!(prove(&proof, &replay)
+            .unwrap_err()
+            .contains("several faces"));
+    }
+
+    #[test]
+    fn a_circular_boss_entry_maps_to_a_larger_coplanar_face() {
+        let source = Boundary {
+            source_id: None,
+            edges: vec![circle(2.0)],
+            area: std::f64::consts::PI * 4.0,
+        };
+        let mut proof = proof_of(source);
+        proof.entry = Some(([0.0, 0.0, -1.0], false));
+        proof.placements = vec![[0.0; 3], [1.0, 0.0, 0.0]];
+        let boundary = Boundary {
+            source_id: None,
+            edges: vec![
+                Edge::Line {
+                    start: [-10.0, -10.0, 0.0],
+                    end: [10.0, -10.0, 0.0],
+                },
+                Edge::Line {
+                    start: [10.0, -10.0, 0.0],
+                    end: [10.0, 10.0, 0.0],
+                },
+                Edge::Line {
+                    start: [10.0, 10.0, 0.0],
+                    end: [-10.0, 10.0, 0.0],
+                },
+                Edge::Line {
+                    start: [-10.0, 10.0, 0.0],
+                    end: [-10.0, -10.0, 0.0],
+                },
+            ],
+            area: 400.0,
+        };
+        let mut edges = replay_lines(&boundary);
+        for edge in &mut edges {
+            edge.name = "cap".to_owned();
+        }
+        let mut cap = flat_face("cap");
+        cap.area = 400.0;
+        let mut replay = Replay {
+            bodies: vec![("boss".to_owned(), edges)],
+            faces: vec![vec![cap]],
+        };
+        assert!(prove(&proof, &replay).is_ok());
+        proof.placements.push([11.0, 0.0, 0.0]);
+        assert!(prove(&proof, &replay).is_err());
+        proof.placements.pop();
+        replay.faces[0][0].point[2] = 1.0;
+        assert!(prove(&proof, &replay).is_err());
+        replay.faces[0][0].point[2] = 0.0;
         let duplicate = replay.faces[0][0].clone();
         replay.faces[0].push(duplicate);
         assert!(prove(&proof, &replay)
@@ -1676,6 +2941,250 @@ mod tests {
         }
     }
 
+    fn square_boundary(split: bool) -> Boundary {
+        let points = if split {
+            vec![
+                (0.0, 0.0),
+                (4.0, 0.0),
+                (10.0, 0.0),
+                (10.0, 3.0),
+                (10.0, 7.0),
+                (10.0, 10.0),
+                (0.0, 10.0),
+                (0.0, 0.0),
+            ]
+        } else {
+            vec![
+                (0.0, 0.0),
+                (10.0, 0.0),
+                (10.0, 10.0),
+                (0.0, 10.0),
+                (0.0, 0.0),
+            ]
+        };
+        Boundary {
+            source_id: None,
+            area: 100.0,
+            edges: points
+                .windows(2)
+                .map(|pair| Edge::Line {
+                    start: [pair[0].0, pair[0].1, 0.0],
+                    end: [pair[1].0, pair[1].1, 0.0],
+                })
+                .collect(),
+        }
+    }
+
+    fn replay_lines(face: &Boundary) -> Vec<ReplayedEdge> {
+        face.edges
+            .iter()
+            .map(|edge| {
+                let (a, b) = edge.ends();
+                rebuilt(
+                    (a[0], a[1]),
+                    ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0),
+                    (b[0], b[1]),
+                )
+            })
+            .collect()
+    }
+
+    fn proof_of(face: Boundary) -> Proof {
+        Proof {
+            sketch: 0,
+            name: String::new(),
+            origin: [0.0; 3],
+            x: [1.0, 0.0, 0.0],
+            y: [0.0, 1.0, 0.0],
+            faces: vec![face],
+            entry: None,
+            placements: Vec::new(),
+            cylindrical_terminal: false,
+            transform_refusal: None,
+            input_faces: Vec::new(),
+        }
+    }
+
+    fn flat_face(name: &str) -> ReplayedFace {
+        ReplayedFace {
+            name: name.to_owned(),
+            area: 100.0,
+            normal: Some([0.0, 0.0, 1.0]),
+            cylinder: None,
+            point: [0.0; 3],
+        }
+    }
+
+    /// The rebuilt body: each edge named as given, the first name being the face's own.
+    fn named_replay(edges: &mut [ReplayedEdge], faces: Vec<ReplayedFace>) -> Replay {
+        for (k, edge) in edges.iter_mut().enumerate() {
+            edge.name = if k % 2 == 0 { "face" } else { "Chamfer1" }.to_owned();
+        }
+        Replay {
+            bodies: vec![("body".to_owned(), edges.to_vec())],
+            faces: vec![faces],
+        }
+    }
+
+    #[test]
+    fn a_face_whose_side_a_later_feature_split_is_found_either_way_round() {
+        for (source, target) in [(true, false), (false, true)] {
+            let proof = proof_of(square_boundary(source));
+            let mut edges = replay_lines(&square_boundary(target));
+            let replay = named_replay(&mut edges, vec![flat_face("face")]);
+            assert!(prove_selected(&proof, &replay, &mut Vec::new()).is_ok());
+        }
+    }
+
+    #[test]
+    fn an_equal_area_face_with_another_outline_is_refused() {
+        let points = [
+            (0.0, 0.0),
+            (14.0, 0.0),
+            (14.0, 4.0),
+            (4.0, 4.0),
+            (4.0, 15.0),
+            (0.0, 15.0),
+            (0.0, 0.0),
+        ];
+        let l_shape = Boundary {
+            source_id: None,
+            area: 100.0,
+            edges: points
+                .windows(2)
+                .map(|pair| Edge::Line {
+                    start: [pair[0].0, pair[0].1, 0.0],
+                    end: [pair[1].0, pair[1].1, 0.0],
+                })
+                .collect(),
+        };
+        let mut edges = replay_lines(&square_boundary(false));
+        let replay = named_replay(&mut edges, vec![flat_face("face")]);
+        assert!(prove_selected(&proof_of(l_shape.clone()), &replay, &mut Vec::new()).is_err());
+        let mut edges = replay_lines(&l_shape);
+        let replay = named_replay(&mut edges, vec![flat_face("face")]);
+        assert!(
+            prove_selected(&proof_of(square_boundary(true)), &replay, &mut Vec::new()).is_err()
+        );
+    }
+
+    #[test]
+    fn two_faces_that_both_match_after_joining_are_ambiguous() {
+        let mut edges = replay_lines(&square_boundary(false));
+        for edge in &mut edges {
+            edge.name = "face|twin".to_owned();
+        }
+        let replay = Replay {
+            bodies: vec![("body".to_owned(), edges)],
+            faces: vec![vec![flat_face("face"), flat_face("twin")]],
+        };
+        let reason =
+            prove_selected(&proof_of(square_boundary(true)), &replay, &mut Vec::new()).unwrap_err();
+        assert!(reason.contains("several faces"), "{reason}");
+    }
+
+    #[test]
+    fn a_coplanar_edge_off_the_outline_is_not_taken_for_a_side() {
+        let mut edges = replay_lines(&square_boundary(false));
+        let mut replay = named_replay(&mut edges, vec![flat_face("face")]);
+        replay.bodies[0]
+            .1
+            .push(rebuilt((20.0, 0.0), (25.0, 0.0), (30.0, 0.0)));
+        assert!(prove_selected(&proof_of(square_boundary(true)), &replay, &mut Vec::new()).is_ok());
+    }
+
+    #[test]
+    fn collinear_partition_matches_in_both_directions() {
+        for (source, target) in [(true, false), (false, true)] {
+            let source = square_boundary(source);
+            let mut target = replay_lines(&square_boundary(target));
+            // Naming order and edge orientation need not follow loop traversal.
+            target.reverse();
+            for edge in &mut target {
+                std::mem::swap(&mut edge.start, &mut edge.end);
+            }
+            assert!(bounds(&source, &target.iter().collect::<Vec<_>>()));
+        }
+    }
+
+    #[test]
+    fn collinear_partition_rejects_a_real_turn_gap_or_overlap() {
+        for offset in [0.001, -0.001] {
+            let mut source = square_boundary(true);
+            if let Some(Edge::Line { end, .. }) = source.edges.get_mut(0) {
+                end[0] += offset;
+            }
+            let target = replay_lines(&square_boundary(false));
+            assert!(!bounds(&source, &target.iter().collect::<Vec<_>>()));
+            let split = replay_lines(&source);
+            assert!(!bounds(
+                &square_boundary(false),
+                &split.iter().collect::<Vec<_>>()
+            ));
+        }
+        let mut source = square_boundary(true);
+        if let Some(Edge::Line { end, .. }) = source.edges.get_mut(0) {
+            end[1] = 0.001;
+        }
+        if let Some(Edge::Line { start, .. }) = source.edges.get_mut(1) {
+            start[1] = 0.001;
+        }
+        let target = replay_lines(&square_boundary(false));
+        assert!(!bounds(&source, &target.iter().collect::<Vec<_>>()));
+        let split = replay_lines(&source);
+        assert!(!bounds(
+            &square_boundary(false),
+            &split.iter().collect::<Vec<_>>()
+        ));
+    }
+
+    #[test]
+    fn missing_face_pick_records_source_ids_on_the_row() {
+        let mut boundary = quarter_disc();
+        boundary.source_id = Some("face-a".to_owned());
+        let mut other = boundary.clone();
+        other.source_id = Some("face-b".to_owned());
+        let proof = Proof {
+            sketch: 0,
+            name: String::new(),
+            origin: [0.0; 3],
+            x: [1.0, 0.0, 0.0],
+            y: [0.0, 1.0, 0.0],
+            faces: vec![boundary, other],
+            entry: None,
+            placements: Vec::new(),
+            cylindrical_terminal: false,
+            transform_refusal: None,
+            input_faces: Vec::new(),
+        };
+        let mut row = dutchman_core::FeatureOutcome {
+            source_id: Some("feature-a".to_owned()),
+            selected_face_ids: Vec::new(),
+            fillet_order_evidence: None,
+            blend_diagnostics: Vec::new(),
+            output: Default::default(),
+            name: None,
+            kind: "extrude".to_owned(),
+            status: dutchman_core::FeatureStatus::Blocked,
+            reason: None,
+            ordinal: None,
+            variant: None,
+            profile_unverified: false,
+            reapplied: false,
+            final_body: false,
+            inferred: None,
+        };
+        let replay = Replay {
+            bodies: Vec::new(),
+            faces: Vec::new(),
+        };
+        let reason = prove_for_outcome(&proof, &replay, Some(&mut row)).unwrap_err();
+        assert!(reason.contains("is not among the faces SolidCraft rebuilds before it"));
+        // Only the face that was not found is named, not every face of the pick.
+        assert_eq!(row.selected_face_ids, ["face-a"]);
+        assert_eq!(row.source_id.as_deref(), Some("feature-a"));
+    }
+
     /// A unit quarter disc: an arc from (1, 0) to (0, 1) about the origin, closed by two lines.
     fn quarter_disc() -> Boundary {
         let half = std::f64::consts::FRAC_1_SQRT_2;
@@ -1690,6 +3199,7 @@ mod tests {
             .unwrap()
         };
         Boundary {
+            source_id: None,
             edges: vec![
                 arc,
                 line((0.0, 1.0), (0.0, 0.0)),
@@ -1748,6 +3258,7 @@ mod tests {
             .unwrap()
         };
         let boundary = Boundary {
+            source_id: None,
             edges: vec![
                 line((0.0, 0.0), (10.0, 0.0)),
                 line((10.0, 0.0), (10.0, 10.0)),
@@ -1767,7 +3278,7 @@ mod tests {
     }
 
     fn arc_row(centre_z: f64, from: f64, to: f64) -> Value {
-        // A quarter arc of radius 5 about the z axis at height `centre_z`.
+        // A quarter arc of radius 5 about the z axis at height `center_z`.
         let at = |a: f64| json!({"x": 5.0 * a.cos(), "y": 5.0 * a.sin(), "z": centre_z});
         let mid = (from + to) / 2.0;
         json!({"edge": "e", "interior": at(mid), "start": at(from), "end": at(to), "tangent": {"x": -mid.sin(), "y": mid.cos(), "z": 0.0}, "faces": []})
@@ -1787,7 +3298,16 @@ mod tests {
             line(quarter),
         ];
         let edges: Vec<Edge> = rows.iter().map(|r| edge(r).unwrap()).collect();
-        let p = point_in(&Boundary { edges, area: 1.0 }, false).unwrap();
+        let p = point_in(
+            &Boundary {
+                source_id: None,
+                edges,
+                area: 1.0,
+            },
+            false,
+            false,
+        )
+        .unwrap();
         let half = quarter / 2.0;
         assert!((p[0] - 5.0 * half.cos()).abs() < 1e-6, "{p:?}");
         assert!((p[1] - 5.0 * half.sin()).abs() < 1e-6, "{p:?}");
@@ -1796,7 +3316,7 @@ mod tests {
 
     #[test]
     fn a_thin_frame_with_many_holes_gets_a_point_outside_every_hole() {
-        // Synthetic rectangular frame: every old corner-triangle centre lies in
+        // Synthetic rectangular frame: every old corner-triangle center lies in
         // the central opening. Twenty circular perforations occupy the top rail.
         let rectangle = |low: [f64; 2], high: [f64; 2]| {
             let corners = [low, [high[0], low[1]], high, [low[0], high[1]]];
@@ -1818,7 +3338,16 @@ mod tests {
             radius: 0.35,
             axis: [0.0, 0.0, 1.0],
         }));
-        let p = point_in(&Boundary { edges, area: 0.0 }, true).unwrap();
+        let p = point_in(
+            &Boundary {
+                source_id: None,
+                edges,
+                area: 0.0,
+            },
+            true,
+            false,
+        )
+        .unwrap();
         assert_eq!(p[2], 0.0);
         assert!(
             p[0] > 0.001 && p[0] < 119.999 && p[1] > 0.001 && p[1] < 79.999,
@@ -1846,7 +3375,16 @@ mod tests {
                 .unwrap()
             })
             .collect();
-        let p = point_in(&Boundary { edges, area: 100.0 }, false).unwrap();
+        let p = point_in(
+            &Boundary {
+                source_id: None,
+                edges,
+                area: 100.0,
+            },
+            false,
+            false,
+        )
+        .unwrap();
         assert!(
             p[0] > 1.0 && p[0] < 9.0 && p[1] > 1.0 && p[1] < 9.0,
             "{p:?}"

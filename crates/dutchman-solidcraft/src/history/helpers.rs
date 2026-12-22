@@ -13,7 +13,21 @@ pub(super) fn is_helper(feature: &Value) -> bool {
         && operation(feature)
             .get("kind")
             .and_then(Value::as_str)
-            .is_some_and(dutchman_core::is_native_binder))
+            .is_some_and(|kind| {
+                dutchman_core::is_native_binder(kind)
+                    || dutchman_core::is_native_coordinate_system(kind)
+            }))
+}
+
+/// A binder, or a native operation other than a coordinate frame: its source geometry must
+/// resolve. A native coordinate frame only places later features.
+fn is_binder_like(kind: &str, definition: &Value) -> bool {
+    kind == "binder"
+        || (kind == "native"
+            && !definition
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(dutchman_core::is_native_coordinate_system))
 }
 
 fn contains(value: &Value, ids: &[&str]) -> bool {
@@ -60,7 +74,7 @@ pub(super) fn map(feature: &Value, ctx: &Context, report: &mut Report) -> Result
     }
     let definition = operation(feature);
     let kind = super::operation_kind(feature).unwrap_or_default();
-    if matches!(kind, "binder" | "native") {
+    if is_binder_like(kind, definition) {
         // A construction plane has one carrier frame, already carried by attached sketches.
         // A native subelement selector on a solid does not prove which source face it means.
         let source = definition
@@ -114,10 +128,10 @@ pub(super) fn map(feature: &Value, ctx: &Context, report: &mut Report) -> Result
             .get("position")
             .is_some_and(Value::is_object),
         Some("datum_axis") => {
-            operation(user).get("origin").is_some_and(Value::is_object)
-                && operation(user)
-                    .get("direction")
-                    .is_some_and(Value::is_object)
+            // The model layer nests the axis under `axis`; older rows state it flat.
+            let axis = operation(user).get("axis").unwrap_or(operation(user));
+            axis.get("origin").is_some_and(Value::is_object)
+                && axis.get("direction").is_some_and(Value::is_object)
         }
         _ => false,
     }) {
@@ -128,7 +142,11 @@ pub(super) fn map(feature: &Value, ctx: &Context, report: &mut Report) -> Result
         );
         Ok(Mapped::Nothing)
     } else {
-        Err(format!("a {} used by a later feature is not mapped yet: the dependent feature does not carry its resolved placement", kind.replace('_', " ")))
+        let name = match definition.get("kind").and_then(Value::as_str) {
+            Some(native) if kind == "native" => format!("native {native}"),
+            _ => kind.replace('_', " "),
+        };
+        Err(format!("a {name} used by a later feature is not mapped yet: the dependent feature does not carry its resolved placement"))
     }
 }
 
@@ -157,6 +175,13 @@ fn unresolved(value: &Value) -> bool {
     }
 }
 
+/// A number as text with float noise removed: 12 significant digits, trailing zeros trimmed,
+/// so `30.000000000000004` is `30` and `0.1 + 0.2` is `0.3` on every platform.
+pub(crate) fn clean(value: f64) -> String {
+    let rounded = format!("{value:.11e}").parse::<f64>().unwrap_or(value);
+    format!("{rounded}")
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
@@ -179,6 +204,8 @@ mod tests {
             json!({"kind": "binder", "value": {}}),
             json!({"kind": "native", "value": {"kind": "PartDesign::SubShapeBinder", "parameters": {}}}),
             json!({"kind": "native", "value": {"kind": "PartDesign::ShapeBinder", "parameters": {}}}),
+            json!({"kind": "native", "value": {"kind": "CoordinateSystem", "parameters": {}}}),
+            json!({"kind": "native", "value": {"kind": "JointOrigin", "parameters": {}}}),
         ] {
             let helper = helper(definition);
             assert!(is_helper(&helper));
@@ -197,6 +224,64 @@ mod tests {
                 .any(|loss| loss.severity == Severity::Info
                     && loss.detail == "helper not converted: nothing uses it"));
         }
+    }
+
+    #[test]
+    fn a_used_native_coordinate_system_needs_users_that_carry_their_placement() {
+        let frame = helper(
+            json!({"kind": "native", "value": {"kind": "CoordinateSystem", "parameters": {}}}),
+        );
+        assert!(is_helper(&frame));
+        let wire =
+            json!({"features": [frame.clone(), user(json!({"kind": "combine", "value": {}}))]});
+        let ctx = Context::testing(&wire);
+        let refused = map(&wire["features"][0], &ctx, &mut Report::default())
+            .err()
+            .unwrap();
+        assert!(
+            refused.contains("does not carry its resolved placement"),
+            "{refused}"
+        );
+        let wire = json!({"features": [frame, user(json!({"kind": "datum_point", "value": {"position": {"x": 1, "y": 2, "z": 3}}}))]});
+        let ctx = Context::testing(&wire);
+        assert!(matches!(
+            map(&wire["features"][0], &ctx, &mut Report::default()),
+            Ok(Mapped::Nothing)
+        ));
+    }
+
+    #[test]
+    fn joint_origins_require_resolved_consumers() {
+        let origin =
+            helper(json!({"kind": "native", "value": {"kind": "JointOrigin", "parameters": {}}}));
+        assert!(is_helper(&origin));
+        for resolved in [true, false] {
+            let wire = json!({"features": [origin.clone(),
+                user(json!({"kind": "sketch", "value": {"sketch": {"kind": "planar", "sketch": "s"}}}))],
+                "sketches": [{"id": "s", "placement": {"kind": if resolved {"resolved"} else {"unresolved"}}, "profiles": []}]});
+            assert_eq!(
+                map(
+                    &wire["features"][0],
+                    &Context::testing(&wire),
+                    &mut Report::default()
+                )
+                .is_ok(),
+                resolved
+            );
+        }
+        let mut origin = origin;
+        origin["outputs"] = json!(["joint_frame"]);
+        let mut consumer = user(
+            json!({"kind": "pattern", "value": {"axis": {"kind": "unresolved", "native": "joint_frame"}}}),
+        );
+        consumer["dependencies"] = json!([]);
+        let wire = json!({"features": [origin, consumer]});
+        assert!(map(
+            &wire["features"][0],
+            &Context::testing(&wire),
+            &mut Report::default()
+        )
+        .is_err());
     }
 
     #[test]
@@ -331,5 +416,21 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod clean_tests {
+    use super::clean;
+
+    #[test]
+    fn float_noise_is_removed_from_numbers() {
+        assert_eq!(clean(30.000000000000004), "30");
+        assert_eq!(clean(0.1 + 0.2), "0.3");
+        assert_eq!(clean(1.5000000000000002), "1.5");
+        assert_eq!(clean(-0.006000000000000001), "-0.006");
+        assert_eq!(clean(0.0), "0");
+        assert_eq!(clean(12.5), "12.5");
+        assert_eq!(clean(1234567.0), "1234567");
     }
 }

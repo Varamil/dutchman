@@ -6,7 +6,7 @@ use cadmpeg_ir::report::Severity as CadmpegSeverity;
 /// How much a [`Loss`] matters to the person reading the converted design.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
-    /// Detail that has no effect on the geometry (a colour, a note).
+    /// Detail that has no effect on the geometry (a color, a note).
     Info,
     /// Something carried across in a degraded form (history flattened to a body).
     Degraded,
@@ -97,7 +97,7 @@ pub fn read_stage(code: &str) -> Stage {
 /// Stable, name-free categories for appearance assignments left out of the output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppearanceLoss {
-    /// A redundant face colour (retained assignments do not produce a loss).
+    /// A redundant face color (retained assignments do not produce a loss).
     RedundantFace,
     /// A wire body or saved free edge.
     Wire,
@@ -123,6 +123,18 @@ impl AppearanceLoss {
             Self::Other => "dutchman/appearance.other",
         }
     }
+}
+
+/// A feature the source program already flagged as failed in the file itself, before
+/// Dutchman read it. These are kept apart from [`Loss`]es, which are Dutchman's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceError {
+    /// The object's internal name in the source document.
+    pub name: String,
+    /// The name its program shows for it (the label); the internal name when it has none.
+    pub label: String,
+    /// The program's own message, when it saved one.
+    pub message: Option<String>,
 }
 
 /// One thing that did not survive the conversion intact.
@@ -203,7 +215,7 @@ fn area_noun(area: &str, stage: Stage) -> &'static str {
         "geometry" | "carrier" | "curve" | "pcurve" | "curve-on-surface" | "exact" | "brep"
         | "tspline" | "cage" | "morph" | "surface" | "shape" => "shapes",
         "topology" | "body" | "bodies" | "body-reference" | "body-recipe" | "edge" | "vertex"
-        | "polyedge" | "entity" | "element-map" | "face" => "bodies, faces and edges",
+        | "polyedge" | "entity" | "element-map" | "face" => "bodies, faces, and edges",
         "assembly" | "occurrence" | "product" | "placement" | "part" | "parts" | "component"
         | "scope" | "graph" => "assembly structure",
         "xref" | "reference" => "links to other files",
@@ -223,6 +235,7 @@ fn area_noun(area: &str, stage: Stage) -> &'static str {
         "source" | "container" | "structure" | "parse" | "decode" | "directory" | "framing"
         | "native" | "legacy" | "card" | "validation" => "parts of the file",
         "design" => "design details",
+        "tool" | "tools" => "tools",
         "writer" | "export" | "target" => "details of the converted design",
         _ => match stage {
             Stage::Input | Stage::Decode => "parts of the file",
@@ -243,6 +256,14 @@ impl fmt::Display for Loss {
     }
 }
 
+/// One file a board was built from: a path relative to the project root (`/` separators, `..`
+/// where the file lies outside it) and the SHA-256 the module took of its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardInput {
+    pub path: String,
+    pub sha256: String,
+}
+
 /// The most names one report records: enough for any real design, bounded for a hostile one.
 const MAX_NAMES: usize = 100_000;
 
@@ -250,17 +271,56 @@ const MAX_NAMES: usize = 100_000;
 /// succeeded; the report says how faithfully.
 #[derive(Clone, Debug, Default)]
 pub struct Report {
+    /// The writer was asked for no history (`--import-only`): a history the decoder left out
+    /// is then not a stop.
+    history_not_asked: bool,
+    /// What to tell the person about the result, when it is not a failure and not a loss: a
+    /// part that holds only sketches.
+    result_note: Option<String>,
+    /// Bodies mode used by the electronics module; absent when unsupported or not a board.
+    pub board_bodies: Option<String>,
+    pub board_summary: Option<String>,
+    /// Validated, bounded electronics module model provenance.
+    pub board_model_details: Option<serde_json::Map<String, serde_json::Value>>,
+    pub board_mask: Option<String>,
+    pub board_variant: Option<String>,
+    pub board_variants: Vec<String>,
+    /// Files a board was built from, as the module's manifest lists them (`source_inputs`);
+    /// empty when the module reports none.
+    pub board_source_inputs: Vec<BoardInput>,
+    /// Whether `board_source_inputs` leaves out files the manifest listed (over the cap, or
+    /// not a usable entry).
+    pub board_source_inputs_incomplete: bool,
+    /// The version of the program that saved the input file, as `major.minor.revision`.
+    source_version: Option<String>,
     threads: Option<(usize, usize)>,
     part_positions: Option<(crate::PartPositions, crate::PartPositionCounts)>,
     placement_assumptions: Vec<(String, crate::PlacementAssumption)>,
     history_check_skipped: Option<(u64, u64)>,
     verification_tolerances: Option<serde_json::Value>,
+    verification_checks: Vec<serde_json::Value>,
+    /// The commands of features SolidCraft refused on its verified replay, in the order it
+    /// refused them; only `--write-replay` reads them, they are not part of the report.
+    refused_commands: Vec<serde_json::Value>,
     losses: Vec<Loss>,
+    source_errors: Vec<SourceError>,
+    source_error_total: u64,
     outcome: Option<Outcome>,
     parts: Vec<PartHistory>,
     completeness: Option<Completeness>,
+    /// Parts whose written geometry lacks something the source has, one entry per part.
+    missing_geometry: Vec<MissingGeometry>,
+    /// The check the writer gave, before anything missing made it partial.
+    written_check: Option<Check>,
     joints: std::collections::BTreeMap<String, u64>,
     names: std::collections::BTreeSet<String>,
+    /// Linked components the source file places but doesn't contain: how many, and why the
+    /// design can't be verified complete.
+    missing_links: Option<(u64, String)>,
+    missing_link_names: Vec<String>,
+    missing_link_designs: Vec<(String, u64)>,
+    missing_link_design_count: usize,
+    up_axis: Option<crate::UpAxisReport>,
 }
 
 /// How much of an assembly was placed: every placement its file and its placed sub-assemblies'
@@ -271,6 +331,8 @@ pub struct Completeness {
     pub placed: u64,
     /// Placements of leaf parts with no bodies. These retain their component and joints.
     pub placed_empty: u64,
+    /// Unproven occurrence positions, by part name, including dependent children.
+    pub unplaced: std::collections::BTreeMap<String, u64>,
     /// The placements left out, by the file each places and why, most first.
     pub left_out: Vec<LeftOutGroup>,
 }
@@ -289,12 +351,50 @@ pub struct LeftOutGroup {
 }
 
 impl Completeness {
+    /// Shared text headline using the report's disjoint placement counts.
+    pub fn summary_headline(placed: u64, placements: u64, empty: u64) -> String {
+        if placed == placements && empty == 0 {
+            return format!("assembly: all {placements} placements placed");
+        }
+        let mut summary = format!("assembly: {placed} of {placements} placements placed");
+        if empty > 0 {
+            summary.push_str(&format!("; {empty} placed empty"));
+        }
+        let omitted = placements.saturating_sub(placed).saturating_sub(empty);
+        if omitted > 0 {
+            summary.push_str(&format!("; {omitted} left out:"));
+        }
+        summary
+    }
+
     /// Every placement recorded, placed or not.
     pub fn placements(&self) -> u64 {
         self.left_out.iter().fold(
-            self.placed.saturating_add(self.placed_empty),
+            self.placed
+                .saturating_add(self.placed_empty)
+                .saturating_add(self.unplaced_count()),
             |total, group| total.saturating_add(group.count),
         )
+    }
+
+    /// How many positions could not be read.
+    pub fn unplaced_count(&self) -> u64 {
+        self.unplaced
+            .values()
+            .fold(0u64, |n, count| n.saturating_add(*count))
+    }
+
+    /// Plain explanation of unreadable positions, when present.
+    pub fn unplaced_message(&self) -> Option<String> {
+        match self.unplaced_count() {
+            0 => None,
+            1 => Some(
+                "1 part couldn't be placed (its position in the archive couldn't be read).".into(),
+            ),
+            n => Some(format!(
+                "{n} parts couldn't be placed (their position in the archive couldn't be read)."
+            )),
+        }
     }
 
     /// How many placements were left out.
@@ -306,7 +406,148 @@ impl Completeness {
 
     /// Whether every placement has geometry or holds child placements.
     pub fn is_complete(&self) -> bool {
-        self.placed_empty == 0 && self.left_out.is_empty()
+        self.placed_empty == 0 && self.left_out.is_empty() && self.unplaced.is_empty()
+    }
+}
+
+/// What a written part lacks of the source's geometry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MissingGeometry {
+    /// The body's name when the part is one body, and the part's name otherwise.
+    pub name: String,
+    /// Source faces that the result does not show, the unread ones included.
+    pub faces_missing: u64,
+    /// Every face the source holds.
+    pub faces: u64,
+    /// Edges whose curve could not be read, when nothing checked the result.
+    pub edges_unread: u64,
+    /// Source solids that open as open surfaces.
+    pub open_solids: u64,
+    /// Source solids that open closed, but without a valid volume.
+    pub no_volume: u64,
+    /// Source solids in the part.
+    pub solids: u64,
+    /// Source bodies that the result does not show.
+    pub bodies_missing: u64,
+    /// Source bodies in the part.
+    pub bodies: u64,
+    /// SolidCraft did not open the result, so only what was read is known.
+    pub unchecked: bool,
+}
+
+impl MissingGeometry {
+    /// Whether the part is complete.
+    pub fn is_none(&self) -> bool {
+        self.faces_missing == 0
+            && self.edges_unread == 0
+            && self.open_solids == 0
+            && self.no_volume == 0
+            && self.bodies_missing == 0
+    }
+
+    /// Whether both describe the same part of the design.
+    pub fn same_part(&self, other: &Self) -> bool {
+        (&self.name, self.faces, self.solids, self.bodies)
+            == (&other.name, other.faces, other.solids, other.bodies)
+    }
+
+    /// Says what is missing, for the person who converted the file.
+    pub fn message(&self) -> String {
+        let name = if self.name.trim().is_empty() {
+            "the part".to_owned()
+        } else {
+            format!("\"{}\"", self.name)
+        };
+        let are = |n: u64| if n == 1 { "is" } else { "are" };
+        // The part is named once, in the first clause.
+        let mut said: Vec<String> = Vec::new();
+        if self.bodies_missing > 0 {
+            said.push(if self.bodies == 0 {
+                format!("a body is missing from {name}")
+            } else {
+                format!(
+                    "{} of {} bodies {} missing from {name}",
+                    self.bodies_missing,
+                    self.bodies,
+                    are(self.bodies_missing)
+                )
+            });
+        }
+        if self.faces_missing > 0 {
+            let from = if said.is_empty() {
+                format!(" from {name}")
+            } else {
+                String::new()
+            };
+            said.push(format!(
+                "{} of {} faces {} missing{from}",
+                self.faces_missing,
+                self.faces,
+                are(self.faces_missing)
+            ));
+        }
+        if self.edges_unread > 0 {
+            let of = if said.is_empty() {
+                format!(" of {name}")
+            } else {
+                String::new()
+            };
+            let (edges, curves) = if self.edges_unread == 1 {
+                ("edge", "its curve")
+            } else {
+                ("edges", "their curves")
+            };
+            said.push(format!(
+                "{} {edges}{of} {} incomplete: we can't read {curves} yet",
+                self.edges_unread,
+                are(self.edges_unread)
+            ));
+        }
+        if self.open_solids > 0 {
+            said.push(match (self.solids <= 1, said.is_empty()) {
+                (true, true) => format!("{name} opens as an open surface, not a solid"),
+                (true, false) => "it opens as an open surface, not a solid".to_owned(),
+                (false, first) => {
+                    let (of, within) = if first {
+                        ("of", format!(" in {name}"))
+                    } else {
+                        ("of its", String::new())
+                    };
+                    let opens = if self.open_solids == 1 {
+                        "opens as an open surface"
+                    } else {
+                        "open as open surfaces"
+                    };
+                    format!(
+                        "{} {of} {} solids{within} {opens}",
+                        self.open_solids, self.solids
+                    )
+                }
+            });
+        }
+        if self.no_volume > 0 {
+            said.push(match (self.solids <= 1, said.is_empty()) {
+                (true, true) => format!(
+                    "SolidCraft can't measure a volume for {name}, so it isn't a complete solid"
+                ),
+                (true, false) => "SolidCraft can't measure its volume".to_owned(),
+                (false, first) => {
+                    let (of, within) = if first {
+                        ("of the", format!(" in {name}"))
+                    } else {
+                        ("of its", String::new())
+                    };
+                    format!(
+                        "SolidCraft can't measure a volume for {} {of} {} solids{within}",
+                        self.no_volume, self.solids
+                    )
+                }
+            });
+        }
+        if self.unchecked {
+            said.push("SolidCraft didn't check the result".to_owned());
+        }
+        format!("{}.", said.join("; "))
     }
 }
 
@@ -331,6 +572,16 @@ pub enum Mode {
     /// Imported geometry without body-building history, possibly with reference sketches.
     Import,
 }
+
+/// Loss code for a feature history the decoder read and left out, writing the geometry alone,
+/// because the full model failed cadmpeg's checks. A writer's outcome is then never
+/// `NotApplicable`: [`Report::set_outcome`] makes it `Flattened` with this loss's detail.
+pub const HISTORY_LEFT_OUT: &str = "history/left-out-for-checks";
+
+/// Loss code of a part whose history `--stop-at-feature` cut short: the features after the
+/// named one are left out, and the finished design's stored shape stays as it is, so no kept
+/// feature is the design's last.
+pub const HISTORY_CUT: &str = "history/cut-on-request";
 
 /// What became of the history's check, with the reason where there is one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -393,6 +644,14 @@ pub enum OutputMatch {
 /// What became of one source feature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FeatureOutcome {
+    /// The feature id in the source model, when available.
+    pub source_id: Option<String>,
+    /// Source face ids that could not be found during face-profile proof.
+    pub selected_face_ids: Vec<String>,
+    /// Face-order evidence for a two-offset fillet, or `none` when unproven.
+    pub fillet_order_evidence: Option<String>,
+    /// Enum-only blend decode rows: kind, cross-section, set kind, seed resolution.
+    pub blend_diagnostics: Vec<[String; 4]>,
     /// Link to the features retained in the saved design.
     pub output: FeatureOutput,
     /// Its name in the source, when it has one.
@@ -418,6 +677,96 @@ pub struct FeatureOutcome {
     /// It mapped with a selection the source does not record, which Dutchman inferred: never
     /// an exact reading of the source.
     pub inferred: Option<Inferred>,
+}
+
+/// Where a partial history hands over to the imported rest of the design: the converted
+/// features come first, then one imported body holds the source's final shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestImported {
+    /// The part the history belongs to, when the rows of several parts are given together.
+    pub part: Option<String>,
+    /// How many features, from the first, are editable.
+    pub converted: usize,
+    /// The first feature that is not converted.
+    pub from: String,
+    /// Why it is not converted.
+    pub reason: Option<String>,
+}
+
+impl RestImported {
+    /// The first feature not converted in a design's rows, given as each row's status, name
+    /// and reason in timeline order; `None` when every feature converted. Rows of an
+    /// assembly are named "part: feature"; the first part to stop is the one reported.
+    pub fn find<'a>(
+        rows: impl IntoIterator<Item = (FeatureStatus, Option<&'a str>, Option<&'a str>)>,
+    ) -> Option<Self> {
+        let rows: Vec<_> = rows.into_iter().collect();
+        let split = |name: &'a str| name.split_once(": ");
+        let of_parts = !rows.is_empty()
+            && rows
+                .iter()
+                .all(|(_, name, _)| name.is_some_and(|name| split(name).is_some()));
+        let blocked = rows
+            .iter()
+            .position(|(status, _, _)| *status == FeatureStatus::Blocked)?;
+        let (_, name, reason) = rows.get(blocked)?;
+        let name = name.unwrap_or("the next feature");
+        let (part, from) = match split(name) {
+            Some((part, from)) if of_parts => (Some(part), from),
+            _ => (None, name),
+        };
+        let converted = rows
+            .iter()
+            .take(blocked)
+            .filter(|(status, row, _)| {
+                *status == FeatureStatus::Mapped
+                    && (!of_parts || row.and_then(split).map(|(of, _)| of) == part)
+            })
+            .count();
+        Some(Self {
+            part: part.map(str::to_owned),
+            converted,
+            from: from.to_owned(),
+            reason: reason
+                .map(|reason| reason.trim().trim_end_matches('.').to_owned())
+                .filter(|reason| !reason.is_empty()),
+        })
+    }
+
+    /// The same, from a report's feature rows.
+    pub fn of(features: &[FeatureOutcome]) -> Option<Self> {
+        Self::find(
+            features
+                .iter()
+                .map(|f| (f.status, f.name.as_deref(), f.reason.as_deref())),
+        )
+    }
+
+    /// The sentence every report gives: "Features 1-7 are editable; from Hole 1 on, the
+    /// part is one imported body.", then why the first feature did not convert.
+    pub fn sentence(&self) -> String {
+        let editable = match self.converted {
+            0 => "no feature is editable".to_owned(),
+            1 => "feature 1 is editable".to_owned(),
+            n => format!("features 1\u{2013}{n} are editable"),
+        };
+        let mut text = format!(
+            "{editable}; from {} on, the part is one imported body.",
+            self.from
+        );
+        match &self.part {
+            Some(part) => text.insert_str(0, &format!("{part}: ")),
+            None => {
+                if let Some(first) = text.get_mut(..1) {
+                    first.make_ascii_uppercase();
+                }
+            }
+        }
+        if let Some(reason) = &self.reason {
+            text.push_str(&format!(" {}: {reason}.", self.from));
+        }
+        text
+    }
 }
 
 /// How a selection the source does not record was inferred: candidates rebuilt in the target
@@ -470,6 +819,53 @@ pub enum FeatureStatus {
 }
 
 impl Report {
+    /// Features the source file already had flagged as failed in FreeCAD, before converting.
+    pub fn source_errors(&self) -> &[SourceError] {
+        &self.source_errors
+    }
+
+    /// How many features the source file had flagged as failed, which can exceed the rows kept.
+    pub fn source_error_total(&self) -> u64 {
+        self.source_error_total.max(self.source_errors.len() as u64)
+    }
+
+    /// Records features the source file already had flagged as failed in FreeCAD. `total`
+    /// counts them all; `errors` holds the ones kept.
+    pub fn record_source_errors(&mut self, errors: Vec<SourceError>, total: u64) {
+        self.source_error_total += total.max(errors.len() as u64);
+        self.source_errors.extend(errors);
+    }
+
+    /// The plain sentence for a file that already had errors in FreeCAD, or `None`.
+    pub fn source_errors_message(&self) -> Option<String> {
+        const SHOWN: usize = 10;
+        if self.source_errors.is_empty() {
+            return None;
+        }
+        let mut names: Vec<&str> = Vec::new();
+        for error in &self.source_errors {
+            if !names.contains(&error.label.as_str()) {
+                names.push(&error.label);
+            }
+        }
+        let total = names.len().max(self.source_error_total() as usize);
+        let mut shown = names
+            .iter()
+            .take(SHOWN)
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
+        let list = if total > SHOWN {
+            shown.push(format!("{} more", total - SHOWN));
+            crate::join_list(&shown, crate::Conjunction::And)
+        } else {
+            shown.join(", ")
+        };
+        Some(format!(
+            "This file already had errors in FreeCAD before converting: {list} (fix them in \
+             FreeCAD for a full conversion)."
+        ))
+    }
+
     /// Memory needed and available, in bytes, when a writer skipped the history check.
     pub fn history_check_skipped(&self) -> Option<(u64, u64)> {
         self.history_check_skipped
@@ -488,6 +884,45 @@ impl Report {
     /// Records the tolerances the writer's history check used.
     pub fn set_verification_tolerances(&mut self, tolerances: serde_json::Value) {
         self.verification_tolerances = Some(tolerances);
+    }
+
+    /// The version of the program that saved the input file, as `major.minor.revision`, when
+    /// the file states it as numbers (an Inventor file does). Never read from a name or message.
+    pub fn source_version(&self) -> Option<&str> {
+        self.source_version.as_deref()
+    }
+
+    /// Records the saving program's version once; the first one recorded is kept.
+    pub fn record_source_version(&mut self, version: String) {
+        self.source_version.get_or_insert(version);
+    }
+
+    /// What the source states about its up axis and what the writer did about it.
+    pub fn up_axis(&self) -> Option<&crate::UpAxisReport> {
+        self.up_axis.as_ref()
+    }
+
+    /// Records what the source states about its up axis, with a note when the designs of an
+    /// assembly disagree. The first one recorded is kept.
+    pub fn record_up_axis(&mut self, found: crate::UpAxisFinding, disagreement: Option<String>) {
+        if self.up_axis.is_none() {
+            self.up_axis = Some(crate::UpAxisReport {
+                found,
+                applied: None,
+                disagreement,
+            });
+        }
+    }
+
+    /// Records the orientation a writer applied. A source no reader recorded anything for is
+    /// recorded as unknown.
+    pub fn record_orientation(&mut self, mode: crate::Orientation, stands_up: bool) {
+        let entry = self.up_axis.get_or_insert_with(|| crate::UpAxisReport {
+            found: crate::UpAxisFinding::default(),
+            applied: None,
+            disagreement: None,
+        });
+        entry.applied = Some((mode, stands_up));
     }
 
     /// Requested and bounded maximum Dutchman part workers, excluding child-process threads.
@@ -520,7 +955,7 @@ impl Report {
             severity: Severity::Dropped,
             subject: "appearance".to_owned(),
             code: Some(cause.code().to_owned()),
-            detail: detail.into(),
+            detail: crate::counted_text(&detail.into()),
             stage: Stage::Map,
         });
     }
@@ -537,12 +972,58 @@ impl Report {
             severity,
             subject: subject.into(),
             code: Some(code.to_owned()),
-            detail: detail.into(),
+            detail: crate::counted_text(&detail.into()),
             stage: Stage::Map,
         });
     }
 
-    /// Records a loss that arose at `stage`.
+    /// What to tell the person about a result that is neither a failure nor a loss.
+    pub fn result_note(&self) -> Option<&str> {
+        self.result_note.as_deref()
+    }
+
+    /// Records the note about the result; the first one recorded is kept.
+    pub fn set_result_note(&mut self, note: &str) {
+        self.result_note.get_or_insert_with(|| note.to_owned());
+    }
+
+    /// Records that the writer was asked for no history (`--import-only`).
+    pub fn mark_history_not_asked(&mut self) {
+        self.history_not_asked = true;
+    }
+
+    /// Why the decoder left a history out and wrote the geometry alone, when it did: the
+    /// design's own (`part` `None`), or that of the assembly part read from file `part`, whose
+    /// losses are listed under its name.
+    pub fn history_left_out(&self, part: Option<&str>) -> Option<&str> {
+        let subject = match part {
+            Some(file) => format!("{file}: history"),
+            None => "history".to_owned(),
+        };
+        self.losses
+            .iter()
+            .find(|loss| loss.code.as_deref() == Some(HISTORY_LEFT_OUT) && loss.subject == subject)
+            .map(|loss| loss.detail.as_str())
+    }
+
+    /// [`Report::push_at`] with a loss code.
+    pub fn push_coded_at(
+        &mut self,
+        stage: Stage,
+        severity: Severity,
+        subject: impl Into<String>,
+        code: &str,
+        detail: impl Into<String>,
+    ) {
+        self.losses.push(Loss {
+            severity,
+            subject: subject.into(),
+            code: Some(code.to_owned()),
+            detail: crate::counted_text(&detail.into()),
+            stage,
+        });
+    }
+
     pub fn push_at(
         &mut self,
         stage: Stage,
@@ -554,7 +1035,7 @@ impl Report {
             severity,
             subject: subject.into(),
             code: None,
-            detail: detail.into(),
+            detail: crate::counted_text(&detail.into()),
             stage,
         });
     }
@@ -585,8 +1066,13 @@ impl Report {
             code: Some(code.clone()),
             detail: if code == "f3d/material.not-transferred" {
                 "Materials and appearances were not carried over.".to_owned()
+            } else if code == "sldprt/geometry.carrier-approximated" {
+                format!(
+                    "SolidWorks geometry uses approximate curve carriers; exact curved boundaries are not guaranteed. {} Check curved faces against the source before using the converted shape; restoring exact carriers is not supported yet.",
+                    note.message
+                )
             } else {
-                note.message.clone()
+                crate::counted_text(&note.message)
             },
             stage,
         });
@@ -627,6 +1113,13 @@ impl Report {
             None => self.part_positions = Some((mode, counts)),
         }
     }
+    /// Forgets how a part was placed and the notes about it, for a part read on its own whose
+    /// place something else states: a parts package says where each of its parts goes.
+    pub(crate) fn forget_part_positions(&mut self) {
+        self.part_positions = None;
+        self.placement_assumptions.clear();
+        self.losses.retain(|loss| loss.subject != "part positions");
+    }
     /// Records a part placed by an assumption, by the names the design gives it.
     pub(crate) fn assume_placement(&mut self, part: String, why: crate::PlacementAssumption) {
         self.placement_assumptions.push((part, why));
@@ -659,15 +1152,17 @@ impl Report {
         const SHOWN: usize = 20;
         const ISSUE: &str = "https://github.com/dutchman-cad/dutchman/issues/512";
         let names = |parts: &[&str]| {
-            let shown = parts
+            let mut shown = parts
                 .iter()
                 .take(SHOWN)
-                .copied()
-                .collect::<Vec<_>>()
-                .join("; ");
+                .map(|part| (*part).to_owned())
+                .collect::<Vec<_>>();
             match parts.len().saturating_sub(SHOWN) {
-                0 => shown,
-                more => format!("{shown} and {more} more (all in the JSON report)"),
+                0 => shown.join("; "),
+                more => {
+                    shown.push(format!("{more} more (all in the JSON report)"));
+                    crate::join_list(&shown, crate::Conjunction::And)
+                }
             }
         };
         let of = |wanted: &dyn Fn(crate::PlacementAssumption) -> bool| {
@@ -689,14 +1184,77 @@ impl Report {
         if !stored.is_empty() {
             let parts: Vec<&str> = stored.iter().map(String::as_str).collect();
             self.push(Severity::Info, "part positions", format!(
-                "{} parts rest on a stored pose that no joint, saved view or usable later pose confirms. Most are right; check these if one looks misplaced: {}. See {ISSUE}",
+                "{} parts rest on a stored pose that no joint, saved view, or usable later pose confirms. Most are right; check these if one looks misplaced: {}. See {ISSUE}",
                 parts.len(), names(&parts)
             ));
         }
     }
 
+    /// Source comparisons that ran, including explicit reasons for unavailable checks.
+    pub fn verification_checks(&self) -> &[serde_json::Value] {
+        &self.verification_checks
+    }
+
+    /// Records a bounded comparison report for one part.
+    pub fn record_verification_checks(&mut self, checks: serde_json::Value) {
+        if self.verification_checks.len() < MAX_NAMES {
+            self.verification_checks.push(checks);
+        }
+    }
+
+    /// Records the command of a feature SolidCraft refused on its verified replay and the
+    /// conversion then dropped, so a written replay can keep it.
+    pub fn record_refused_command(&mut self, command: serde_json::Value) {
+        if self.refused_commands.len() < MAX_NAMES {
+            self.refused_commands.push(command);
+        }
+    }
+
+    /// The command of the feature SolidCraft refused last, when it refused one.
+    pub fn refused_command(&self) -> Option<&serde_json::Value> {
+        self.refused_commands.last()
+    }
+
     /// Records every loss of `other`, after this report's own.
     pub fn append(&mut self, other: Report) {
+        self.missing_geometry
+            .extend(other.missing_geometry.iter().cloned());
+        self.refused_commands
+            .extend(other.refused_commands.iter().cloned());
+        if let Some(note) = &other.result_note {
+            self.set_result_note(note);
+        }
+        if let Some(up) = other.up_axis.clone() {
+            self.record_up_axis(up.found, up.disagreement);
+        }
+        for checks in other.verification_checks {
+            self.record_verification_checks(checks);
+        }
+        if other.board_model_details.is_some() {
+            self.board_model_details = other.board_model_details.clone();
+        }
+        if other.board_summary.is_some() {
+            self.board_summary = other.board_summary.clone();
+        }
+        if other.board_mask.is_some() {
+            self.board_mask = other.board_mask.clone();
+        }
+        if other.board_variant.is_some() {
+            self.board_variant = other.board_variant.clone();
+        }
+        if !other.board_variants.is_empty() {
+            self.board_variants = other.board_variants.clone();
+        }
+        if !other.board_source_inputs.is_empty() {
+            self.board_source_inputs = other.board_source_inputs.clone();
+            self.board_source_inputs_incomplete = other.board_source_inputs_incomplete;
+        }
+        if other.board_bodies.is_some() {
+            self.board_bodies = other.board_bodies.clone();
+        }
+        if let Some(version) = other.source_version {
+            self.record_source_version(version);
+        }
         self.merge_threads(other.threads);
         if let Some((mode, counts)) = other.part_positions {
             self.record_part_positions(mode, counts);
@@ -707,12 +1265,58 @@ impl Report {
         if self.verification_tolerances.is_none() {
             self.verification_tolerances = other.verification_tolerances;
         }
+        self.source_error_total += other.source_error_total;
+        self.source_errors.extend(other.source_errors);
         self.losses.extend(other.losses);
         self.names.extend(other.names);
     }
 
     /// Records every loss of `other` under `prefix` (`part.ipt: …`), after this report's own.
     pub fn append_prefixed(&mut self, other: Report, prefix: &str) {
+        for missing in &other.missing_geometry {
+            let name = if missing.name == prefix || missing.name.is_empty() {
+                prefix.to_owned()
+            } else {
+                format!("{prefix}: {}", missing.name)
+            };
+            self.missing_geometry.push(MissingGeometry {
+                name,
+                ..missing.clone()
+            });
+        }
+        self.refused_commands
+            .extend(other.refused_commands.iter().cloned());
+        if let Some(up) = other.up_axis.clone() {
+            self.record_up_axis(up.found, up.disagreement);
+        }
+        for checks in other.verification_checks {
+            self.record_verification_checks(checks);
+        }
+        if other.board_model_details.is_some() {
+            self.board_model_details = other.board_model_details.clone();
+        }
+        if other.board_summary.is_some() {
+            self.board_summary = other.board_summary.clone();
+        }
+        if other.board_mask.is_some() {
+            self.board_mask = other.board_mask.clone();
+        }
+        if other.board_variant.is_some() {
+            self.board_variant = other.board_variant.clone();
+        }
+        if !other.board_variants.is_empty() {
+            self.board_variants = other.board_variants.clone();
+        }
+        if !other.board_source_inputs.is_empty() {
+            self.board_source_inputs = other.board_source_inputs.clone();
+            self.board_source_inputs_incomplete = other.board_source_inputs_incomplete;
+        }
+        if other.board_bodies.is_some() {
+            self.board_bodies = other.board_bodies.clone();
+        }
+        if let Some(version) = other.source_version {
+            self.record_source_version(version);
+        }
         self.merge_threads(other.threads);
         if let Some((mode, counts)) = other.part_positions {
             self.record_part_positions(mode, counts);
@@ -723,6 +1327,12 @@ impl Report {
         if self.verification_tolerances.is_none() {
             self.verification_tolerances = other.verification_tolerances;
         }
+        self.source_error_total += other.source_error_total;
+        self.source_errors
+            .extend(other.source_errors.into_iter().map(|error| SourceError {
+                label: format!("{prefix}: {}", error.label),
+                ..error
+            }));
         self.losses
             .extend(other.losses.into_iter().map(|loss| Loss {
                 subject: format!("{prefix}: {}", loss.subject),
@@ -747,8 +1357,220 @@ impl Report {
     }
 
     /// Records what the writer made of the design.
-    pub fn set_outcome(&mut self, outcome: Outcome) {
+    pub fn set_outcome(&mut self, mut outcome: Outcome) {
+        // A history the decoder had and left out (its full model failed cadmpeg's checks, so the
+        // geometry was written alone) is a stop, not a design without history, unless no
+        // history was asked for. An assembly part's is its own stop, which the writer names.
+        if matches!(outcome.check, Check::NotApplicable(_)) && !self.history_not_asked {
+            if let Some(why) = self.history_left_out(None) {
+                outcome.check = Check::Flattened(why.to_owned());
+            }
+        }
+        // A design missing linked components is never verified complete, whatever its replay says.
+        if let (Some((_, why)), Check::Verified) = (&self.missing_links, &outcome.check) {
+            outcome.check = Check::Unverified(why.clone());
+        }
+        self.written_check = Some(outcome.check.clone());
         self.outcome = Some(outcome);
+        self.refresh_check();
+    }
+
+    /// Makes the outcome's check say what is missing now: partial while something is, and the
+    /// writer's own check otherwise.
+    fn refresh_check(&mut self) {
+        let message = self.incomplete_message();
+        if let (Some(outcome), Some(written)) = (&mut self.outcome, &self.written_check) {
+            outcome.check = message.map_or_else(|| written.clone(), Check::Partial);
+        }
+    }
+
+    /// Why the written design lacks parts or geometry of the source, when it does. The result
+    /// is then partial, whatever the history's check says.
+    pub fn incomplete_message(&self) -> Option<String> {
+        let unplaced = self
+            .completeness
+            .as_ref()
+            .and_then(Completeness::unplaced_message);
+        let geometry = self.missing_geometry_message();
+        if unplaced.is_none() && geometry.is_none() {
+            return None;
+        }
+        // The missing designs are the larger cause: say so first.
+        let links = self.missing_links.as_ref().map(|(_, why)| why.clone());
+        let said: Vec<String> = [links, unplaced, geometry].into_iter().flatten().collect();
+        Some(said.join(" "))
+    }
+
+    /// Records what a part's written geometry lacks. A later record of the same part replaces
+    /// the earlier one, and a complete one withdraws it: what SolidCraft opens says more than
+    /// what was read.
+    pub fn record_missing_geometry(&mut self, missing: MissingGeometry) {
+        self.missing_geometry
+            .retain(|known| !known.same_part(&missing));
+        if !missing.is_none() {
+            self.missing_geometry.push(missing);
+        }
+        self.refresh_check();
+    }
+
+    /// The parts whose written geometry lacks something the source has.
+    pub fn missing_geometry(&self) -> impl Iterator<Item = &MissingGeometry> {
+        self.missing_geometry.iter()
+    }
+
+    /// What is missing of the geometry, in words: the first parts by name, and solids left out.
+    pub fn missing_geometry_message(&self) -> Option<String> {
+        const NAMED: usize = 3;
+        let mut said: Vec<String> = self
+            .missing_geometry
+            .iter()
+            .take(NAMED)
+            .map(MissingGeometry::message)
+            .collect();
+        match self.missing_geometry.len().saturating_sub(NAMED) {
+            0 => {}
+            1 => said.push("1 more part is incomplete.".to_owned()),
+            n => said.push(format!("{n} more parts are incomplete.")),
+        }
+        let left_out = self
+            .losses
+            .iter()
+            .filter(|loss| {
+                loss.severity == Severity::Dropped
+                    && matches!(
+                        loss.code.as_deref(),
+                        Some("body.check-failed" | "body.voids-not-closed")
+                    )
+            })
+            .count();
+        match left_out {
+            0 => {}
+            1 => said.push("1 solid is left out; the report names it.".to_owned()),
+            n => said.push(format!("{n} solids are left out; the report names them.")),
+        }
+        // A part file that was not found is not part of the source we were given, and linked
+        // components have their own sentence. Every other part left out is missing.
+        let links = self.missing_links.as_ref().map(|(_, why)| why);
+        let parts = self
+            .completeness
+            .iter()
+            .flat_map(|known| &known.left_out)
+            .filter(|group| group.stage != Stage::Input && Some(&group.reason) != links)
+            .fold(0u64, |total, group| total.saturating_add(group.count));
+        match parts {
+            0 => {}
+            1 => said.push("1 part is left out; the report says why.".to_owned()),
+            n => said.push(format!("{n} parts are left out; the report says why.")),
+        }
+        (!said.is_empty()).then(|| said.join(" "))
+    }
+
+    /// The source places linked components whose designs aren't in the file. The written
+    /// design leaves them out, says so, and is not marked verified.
+    pub fn record_missing_links(&mut self, names: &[String]) {
+        self.record_missing(names, false);
+    }
+
+    /// A Fusion `.f3d` places components inserted from other Fusion designs that the file
+    /// doesn't contain (cadmpeg states their prototype as unresolved). One Dropped loss names
+    /// each missing design and one summary says what to do; the design is left out and never
+    /// marked verified.
+    pub fn record_missing_inserted_designs(&mut self, names: &[String]) {
+        self.record_missing(names, true);
+    }
+
+    fn record_missing(&mut self, names: &[String], inserted: bool) {
+        let count = names.len() as u64;
+        if count == 0 {
+            return;
+        }
+        let plural = count != 1;
+        let why = if inserted {
+            for name in names {
+                let what = if name.is_empty() { "(unnamed)" } else { name };
+                self.push(
+                    Severity::Dropped,
+                    format!("inserted design {what}"),
+                    format!(
+                        "the component {what} is inserted from another Fusion design that this \
+                         .f3d doesn't contain, so it is left out"
+                    ),
+                );
+            }
+            format!(
+                "{count} inserted component{} {} from other Fusion designs that this .f3d \
+                 doesn't contain; convert the whole export folder (or its zip) so the \
+                 inserted designs come along, or export the assembly as a Fusion Archive \
+                 (.f3z) from Fusion's File > Export.",
+                if plural { "s" } else { "" },
+                if plural { "come" } else { "comes" },
+            )
+        } else {
+            let named = if names.iter().all(|name| name.is_empty()) {
+                String::new()
+            } else {
+                format!(" ({})", names.join(", "))
+            };
+            format!(
+                "{count} linked component{} {} in this file{named}. In Fusion, export the \
+                 assembly as .f3z, or put the linked designs' .f3d files next to it",
+                if plural { "s" } else { "" },
+                if plural { "aren't" } else { "isn't" },
+            )
+        };
+        self.push(Severity::Dropped, "linked components", why.clone());
+        let mut designs = std::collections::BTreeMap::<String, u64>::new();
+        for name in names.iter().filter(|name| !name.is_empty()) {
+            let copies = designs.entry(name.clone()).or_default();
+            *copies = copies.saturating_add(1);
+        }
+        self.missing_link_design_count = designs.len();
+        self.missing_link_designs = names
+            .iter()
+            .filter_map(|name| designs.remove(name).map(|copies| (name.clone(), copies)))
+            .take(200)
+            .collect();
+        self.missing_link_names = names
+            .iter()
+            .filter(|name| !name.is_empty())
+            .take(200)
+            .cloned()
+            .collect();
+        self.missing_links = Some((count, why));
+        if let Some(completeness) = self.completeness.take() {
+            self.set_completeness(completeness);
+        }
+        if let Some(outcome) = self.outcome.take() {
+            self.set_outcome(outcome);
+        }
+    }
+
+    /// The sentence saying linked or inserted components are missing from the file, when some are.
+    pub fn missing_links_message(&self) -> Option<&str> {
+        self.missing_links.as_ref().map(|(_, why)| why.as_str())
+    }
+
+    /// Known missing component names, in source order, capped at 200.
+    pub fn missing_link_names(&self) -> &[String] {
+        &self.missing_link_names
+    }
+
+    /// Known designs and their complete copy counts, capped at 200 distinct designs.
+    pub fn missing_link_designs(&self) -> &[(String, u64)] {
+        &self.missing_link_designs
+    }
+
+    /// Distinct known designs before the display cap.
+    pub fn missing_link_design_count(&self) -> usize {
+        self.missing_link_design_count
+    }
+
+    /// How many linked or inserted components the file places but doesn't contain, with the
+    /// sentence saying so, when some are missing.
+    pub fn missing_links(&self) -> Option<(u64, &str)> {
+        self.missing_links
+            .as_ref()
+            .map(|(count, why)| (*count, why.as_str()))
     }
 
     /// What the writer made of the design, when it said.
@@ -772,8 +1594,25 @@ impl Report {
     }
 
     /// Records how much of the assembly was placed.
-    pub fn set_completeness(&mut self, completeness: Completeness) {
+    pub fn set_completeness(&mut self, mut completeness: Completeness) {
+        if let Some((count, why)) = &self.missing_links {
+            if !completeness
+                .left_out
+                .iter()
+                .any(|group| &group.reason == why)
+            {
+                completeness.left_out.push(LeftOutGroup {
+                    file: None,
+                    reason: why.clone(),
+                    stage: Stage::Decode,
+                    count: *count,
+                });
+            }
+        }
         self.completeness = Some(completeness);
+        if let Some(outcome) = self.outcome.take() {
+            self.set_outcome(outcome);
+        }
     }
 
     /// How much of the assembly was placed, for an assembly.
@@ -804,7 +1643,109 @@ impl Report {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn missing_inserted_designs_are_named_one_each_with_one_summary() {
+        let mut report = Report::default();
+        report.set_completeness(Completeness {
+            placed: 1,
+            placed_empty: 0,
+            unplaced: [("Local".to_owned(), 1)].into(),
+            left_out: Vec::new(),
+        });
+        report.record_missing_inserted_designs(&["Washer".to_owned(), String::new()]);
+        report.set_outcome(Outcome {
+            mode: Mode::History,
+            check: Check::Verified,
+            features: Vec::new(),
+        });
+        let dropped: Vec<_> = report
+            .losses()
+            .iter()
+            .filter(|loss| loss.severity == Severity::Dropped)
+            .map(|loss| loss.subject.as_str())
+            .collect();
+        assert_eq!(
+            dropped,
+            [
+                "inserted design Washer",
+                "inserted design (unnamed)",
+                "linked components"
+            ]
+        );
+        let summary = "2 inserted components come from other Fusion designs that this .f3d \
+                       doesn't contain; convert the whole export folder (or its zip) so the \
+                       inserted designs come along, or export the assembly as a Fusion Archive \
+                       (.f3z) from Fusion's File > Export.";
+        let left_out = &report.completeness().unwrap().left_out;
+        assert_eq!(
+            (left_out[0].reason.as_str(), left_out[0].count),
+            (summary, 2)
+        );
+        let Some(Check::Partial(why)) = report.outcome().map(|o| &o.check) else {
+            panic!("expected partial");
+        };
+        assert!(why.starts_with(summary), "{why}");
+        let mut one = Report::default();
+        one.record_missing_inserted_designs(&["Washer".to_owned()]);
+        assert!(one.losses().last().unwrap().detail.starts_with(
+            "1 inserted component comes from other Fusion designs that this .f3d doesn't contain; \
+             convert the whole export folder (or its zip) so the inserted designs come along, \
+             or export the assembly as a Fusion Archive (.f3z) from Fusion's File > Export."
+        ));
+    }
+
+    #[test]
+    fn missing_linked_components_are_left_out_and_never_verified() {
+        let mut report = Report::default();
+        report.set_completeness(Completeness {
+            placed: 2,
+            placed_empty: 0,
+            unplaced: Default::default(),
+            left_out: Vec::new(),
+        });
+        report.record_missing_links(&["Pin".to_owned()]);
+        report.set_outcome(Outcome {
+            mode: Mode::History,
+            check: Check::Verified,
+            features: Vec::new(),
+        });
+        let Some(Check::Unverified(why)) = report.outcome().map(|outcome| &outcome.check) else {
+            panic!("expected unverified");
+        };
+        assert!(
+            why.contains("1 linked component isn't in this file (Pin)"),
+            "{why}"
+        );
+        assert!(why.contains("export the assembly as .f3z"), "{why}");
+        let left_out = &report.completeness().unwrap().left_out;
+        assert_eq!(left_out.len(), 1);
+        assert_eq!(left_out[0].count, 1);
+        // A conversion with no missing links keeps its verified result.
+        let mut clean = Report::default();
+        clean.record_missing_links(&[]);
+        clean.set_outcome(Outcome {
+            mode: Mode::History,
+            check: Check::Verified,
+            features: Vec::new(),
+        });
+        assert_eq!(
+            clean.outcome().map(|outcome| &outcome.check),
+            Some(&Check::Verified)
+        );
+    }
     use super::*;
+
+    #[test]
+    fn verification_evidence_survives_both_report_merges() {
+        let evidence = serde_json::json!({"part":"Cube", "geometry":{"body_count":{"status":"pass","source":1,"written":1}}});
+        let mut a = Report::default();
+        a.record_verification_checks(evidence.clone());
+        let mut b = Report::default();
+        b.append(a.clone());
+        b.append_prefixed(a, "part");
+        assert_eq!(b.verification_checks(), &[evidence.clone(), evidence]);
+    }
 
     #[test]
     fn cadmpeg_losses_are_staged_by_their_code() {
@@ -866,7 +1807,7 @@ mod tests {
                 "Sketches carried over with changes",
                 "Design details left out",
                 "Features carried over with changes",
-                "Bodies, faces and edges left out",
+                "Bodies, faces, and edges left out",
                 "Appearances left out",
             ]
         );
@@ -886,6 +1827,35 @@ mod tests {
 #[cfg(test)]
 mod worker_report_tests {
     use super::Report;
+
+    #[test]
+    fn solidworks_approximation_notes_explain_the_shape_risk_and_keep_evidence() {
+        use cadmpeg_ir::report::loss::{
+            LossKind, LossNamespace, LossNote, LossTaxonomy, NamespacedLossKind,
+        };
+        let kind = LossKind::Namespaced(NamespacedLossKind::new(
+            LossNamespace::new("sldprt").unwrap(),
+            "geometry.carrier-approximated",
+            LossTaxonomy::ProceduralReduced,
+        ));
+        let note = LossNote::new(kind, "Synthetic curve carrier fit evidence.");
+        let mut report = Report::default();
+        report.extend_from_cadmpeg([&note]);
+        let loss = &report.losses()[0];
+        assert_eq!(
+            loss.code.as_deref(),
+            Some("sldprt/geometry.carrier-approximated")
+        );
+        assert!(loss
+            .detail
+            .starts_with("SolidWorks geometry uses approximate curve carriers"));
+        assert!(loss
+            .detail
+            .contains("Synthetic curve carrier fit evidence."));
+        assert!(loss
+            .detail
+            .contains("Check curved faces against the source"));
+    }
 
     #[test]
     fn fusion_material_notes_use_plain_language_and_keep_the_code() {
@@ -929,5 +1899,154 @@ mod worker_report_tests {
         let mut outer = Report::default();
         outer.append_prefixed(report, "assembly.f3z");
         assert_eq!(outer.threads(), Some((0, 6)));
+    }
+}
+
+#[cfg(test)]
+mod rest_imported_tests {
+    use super::*;
+
+    fn rows<'a>(
+        rows: &'a [(FeatureStatus, &'a str, Option<&'a str>)],
+    ) -> impl Iterator<Item = (FeatureStatus, Option<&'a str>, Option<&'a str>)> + 'a {
+        rows.iter()
+            .map(|(status, name, reason)| (*status, Some(*name), *reason))
+    }
+
+    #[test]
+    fn a_part_says_where_its_editable_features_end() {
+        use FeatureStatus::{Blocked, Mapped, NotNeeded};
+        let table = [
+            (Mapped, "Sketch 1", None),
+            (NotNeeded, "Plane 1", None),
+            (Mapped, "Extrude 1", None),
+            (Blocked, "Hole 1", Some("hole is not mapped yet.")),
+            (Blocked, "Hole 2", Some("after the first blocking feature")),
+        ];
+        let rest = RestImported::find(rows(&table)).unwrap();
+        assert_eq!((rest.converted, rest.from.as_str()), (2, "Hole 1"));
+        assert_eq!(
+            rest.sentence(),
+            "Features 1\u{2013}2 are editable; from Hole 1 on, the part is one imported body. \
+             Hole 1: hole is not mapped yet."
+        );
+        let one = [(Mapped, "Sketch 1", None), (Blocked, "Loft 1", None)];
+        assert_eq!(
+            RestImported::find(rows(&one)).unwrap().sentence(),
+            "Feature 1 is editable; from Loft 1 on, the part is one imported body."
+        );
+        let all = [(Mapped, "Sketch 1", None)];
+        assert_eq!(RestImported::find(rows(&all)), None);
+    }
+
+    #[test]
+    fn an_assembly_names_the_first_part_to_stop() {
+        use FeatureStatus::{Blocked, Mapped};
+        let table = [
+            (Mapped, "a.ipt: Sketch 1", None),
+            (Mapped, "a.ipt: Extrude 1", None),
+            (Mapped, "b.ipt: Sketch 1", None),
+            (Blocked, "b.ipt: Loft 1", Some("lofts are not mapped")),
+        ];
+        let rest = RestImported::find(rows(&table)).unwrap();
+        assert_eq!(rest.part.as_deref(), Some("b.ipt"));
+        assert_eq!(
+            rest.sentence(),
+            "b.ipt: feature 1 is editable; from Loft 1 on, the part is one imported body. \
+             Loft 1: lofts are not mapped."
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod history_left_out_tests {
+    use super::*;
+
+    fn none_applies() -> Outcome {
+        Outcome {
+            mode: Mode::Import,
+            check: Check::NotApplicable("the design carries no feature history".to_owned()),
+            features: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_history_left_out_for_cadmpegs_checks_is_a_stop_not_an_absence_of_history() {
+        let mut report = Report::default();
+        report.set_outcome(none_applies());
+        assert!(matches!(
+            report.outcome().unwrap().check,
+            Check::NotApplicable(_)
+        ));
+
+        let mut report = Report::default();
+        report.push_coded_at(
+            Stage::Project,
+            Severity::Degraded,
+            "history",
+            HISTORY_LEFT_OUT,
+            "the feature history, sketches, and parameters are left out and the geometry is written alone: a reason",
+        );
+        report.set_outcome(none_applies());
+        assert!(
+            matches!(&report.outcome().unwrap().check, Check::Flattened(why) if why.contains("left out") && why.contains("a reason")),
+            "{:?}",
+            report.outcome().unwrap().check
+        );
+    }
+
+    fn left_out(report: &mut Report, subject: &str) {
+        report.push_coded_at(
+            Stage::Project,
+            Severity::Degraded,
+            subject,
+            HISTORY_LEFT_OUT,
+            "left out: a reason",
+        );
+    }
+
+    #[test]
+    fn no_history_asked_for_is_never_a_stop() {
+        let mut report = Report::default();
+        left_out(&mut report, "history");
+        report.mark_history_not_asked();
+        report.set_outcome(none_applies());
+        assert!(matches!(
+            report.outcome().unwrap().check,
+            Check::NotApplicable(_)
+        ));
+    }
+
+    #[test]
+    fn a_parts_left_out_history_is_found_by_its_file_and_not_taken_for_the_designs() {
+        let mut part = Report::default();
+        left_out(&mut part, "history");
+        let mut report = Report::default();
+        report.append_prefixed(part, "bracket.ipt");
+        assert_eq!(
+            report.history_left_out(Some("bracket.ipt")),
+            Some("left out: a reason")
+        );
+        assert_eq!(report.history_left_out(Some("plate.ipt")), None);
+        assert_eq!(report.history_left_out(None), None);
+        report.set_outcome(none_applies());
+        assert!(matches!(
+            report.outcome().unwrap().check,
+            Check::NotApplicable(_)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod missing_names_tests {
+    use super::*;
+
+    #[test]
+    fn report_retains_at_most_200_known_names_without_losing_count() {
+        let mut report = Report::default();
+        report.record_missing_links(&(0..205).map(|i| format!("Bracket {i}")).collect::<Vec<_>>());
+        assert_eq!(report.missing_link_names().len(), 200);
+        assert_eq!(report.missing_links().map(|(n, _)| n), Some(205));
     }
 }

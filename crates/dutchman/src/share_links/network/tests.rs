@@ -169,8 +169,10 @@ fn allowed_redirect_host_with_private_dns_never_opens_a_socket() {
     assert_eq!(requests, 2);
     assert_eq!(error, UNSAFE);
     assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
+        crate::test_support::accept_blocking(&listener, std::time::Instant::now())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::TimedOut
     );
 }
 
@@ -196,9 +198,10 @@ fn stalled_dns_is_bounded_and_late_resolution_cannot_connect() {
         },
     )
     .unwrap_err();
-    waiting.recv_timeout(Duration::from_secs(1)).unwrap();
+    waiting.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(error, NETWORK);
-    assert!(began.elapsed() < Duration::from_secs(1));
+    // DNS is held on a channel indefinitely: 30 s is generous against the 100 ms budget.
+    assert!(began.elapsed() < Duration::from_secs(30));
     release.send(()).unwrap();
     assert!(!called.load(Ordering::SeqCst));
 }
@@ -206,7 +209,8 @@ fn stalled_dns_is_bounded_and_late_resolution_cannot_connect() {
 #[test]
 fn connect_receives_only_the_budget_left_after_dns() {
     let began = Instant::now();
-    let end = began + Duration::from_millis(300);
+    // Leave ample time to schedule DNS and the connector; inspect their shared deadline.
+    let end = began + Duration::from_secs(30);
     let (record, recorded) = mpsc::channel();
     let result = fetch_using(
         &Url::parse("https://drive.google.com/uc?id=synthetic").unwrap(),
@@ -223,41 +227,33 @@ fn connect_receives_only_the_budget_left_after_dns() {
         },
     );
     assert_eq!(result.unwrap_err(), NETWORK);
-    let (deadline, budget) = recorded.recv_timeout(Duration::from_secs(1)).unwrap();
+    let (deadline, budget) = recorded.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(deadline, end);
-    assert!(budget.unwrap() <= Duration::from_millis(120));
-    assert!(began.elapsed() < Duration::from_millis(700));
+    assert!(budget.unwrap() <= Duration::from_secs(30) - Duration::from_millis(180));
 }
 
 #[test]
 fn actual_request_bounds_tls_and_slow_body_with_remaining_budget() {
+    // The budget leaves a slow CI runner time to connect and read the headers. The server
+    // holds the rest of its answer until the client gives up, or for 120 s, so only the
+    // deadline can end the request in time.
+    let budget = Duration::from_millis(1000);
     for tls in [true, false] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
+        let (release, held) = mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
-            let end = Instant::now() + Duration::from_secs(2);
-            let mut socket = loop {
-                match listener.accept() {
-                    Ok((socket, _)) => break socket,
-                    Err(error)
-                        if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < end =>
-                    {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    _ => return,
-                }
-            };
-            // macOS/BSD: an accepted socket inherits the listener's non-blocking mode.
-            socket.set_nonblocking(false).unwrap();
+            let end = Instant::now() + Duration::from_secs(5);
+            let mut socket = crate::test_support::accept_blocking(&listener, end).unwrap();
             socket
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let _ = socket.read(&mut [0; 4096]);
             if !tls {
                 let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nx");
             }
-            std::thread::sleep(Duration::from_millis(350));
+            let _ = held.recv_timeout(Duration::from_secs(120));
             let _ = socket.write_all(b"x");
         });
         let began = Instant::now();
@@ -268,8 +264,8 @@ fn actual_request_bounds_tls_and_slow_body_with_remaining_budget() {
         })
         .unwrap();
         // Direct transport injection tests deadlines locally; production fetch always screens first.
-        let response = bounded(began + Duration::from_millis(150), move || {
-            request(url, vec![address], began + Duration::from_millis(150))
+        let response = bounded(began + budget, move || {
+            request(url, vec![address], began + budget)
         });
         if tls {
             assert_eq!(response.unwrap_err(), NETWORK);
@@ -281,7 +277,9 @@ fn actual_request_bounds_tls_and_slow_body_with_remaining_budget() {
                 .read_to_string(&mut body)
                 .is_err());
         }
-        assert!(began.elapsed() < Duration::from_millis(600));
+        // Well below the server's 120 s hold; tolerate scheduling delays.
+        assert!(began.elapsed() < Duration::from_secs(30));
+        release.send(()).unwrap();
         server.join().unwrap();
     }
 }

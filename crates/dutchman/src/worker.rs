@@ -4,6 +4,9 @@
 //! [`WORKER_ARG`]; it prints the file's convert report on stdout and, on stderr, a line as
 //! each stage of the conversion begins, so a stopped file's report says where it stopped.
 
+const MAX_READER_MEMBERS: usize = crate::choices::MAX_ARCHIVE_MEMBERS;
+
+use dutchman_core::activity::Process;
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -13,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use dutchman_core::Stage;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::batch::Job;
 use crate::json::{self, CONVERT};
@@ -49,21 +52,6 @@ pub struct Limits {
     pub design: Option<Duration>,
 }
 
-/// Short helper programs have no window to show.
-#[cfg(windows)]
-trait HideConsoleWindow {
-    fn hide_console_window(&mut self) -> &mut Self;
-}
-
-#[cfg(windows)]
-impl HideConsoleWindow for Command {
-    fn hide_console_window(&mut self) -> &mut Self {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        self.creation_flags(CREATE_NO_WINDOW)
-    }
-}
-
 /// Stops every process this one started, so a conversion can end without leaving them running.
 pub(crate) fn stop_own_children() {
     let own = std::process::id();
@@ -73,15 +61,14 @@ pub(crate) fn stop_own_children() {
             continue;
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let _ = Command::new("kill")
+        let _ = dutchman_core::background_command("kill")
             .args(["-KILL", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
         #[cfg(windows)]
-        let _ = Command::new("taskkill")
-            .hide_console_window()
+        let _ = dutchman_core::background_command("taskkill")
             .args(["/PID", &pid.to_string(), "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -216,6 +203,10 @@ fn minutes(limit: Option<Duration>) -> String {
 /// runaway allocation keeps moving its memory and would otherwise never count as stuck.
 const CEILING_TIMES: u32 = 3;
 
+/// The most designs tracked as read at once. A parallel archive read has a few in flight; the
+/// cap only bounds what a child's events can make the parent hold.
+const MAX_DESIGNS_READ_AT_ONCE: usize = 4096;
+
 /// What a stuck design ran past, as a phrase: "20 minutes with no progress, or 60 minutes in
 /// all".
 fn limit_phrase(limit: Option<Duration>) -> String {
@@ -273,20 +264,47 @@ pub fn run_if_worker() -> Option<ExitCode> {
         }
     };
     stop_when_parent_ends();
+    // Integration tests select one synthetic input; release builds have no abort hook.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("DUTCHMAN_TEST_ABORT_WORKER")
+        .is_some_and(|input| parsed.input.as_os_str() == input)
+    {
+        std::process::abort();
+    }
+    // Integration tests can stall one synthetic input without slowing other conversions or
+    // depending on the decoder's speed. Release builds never consult this hook.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("DUTCHMAN_TEST_STALL_INPUT")
+        .is_some_and(|input| parsed.input.as_os_str() == input)
+    {
+        eprintln!("{STAGE_MARK}decode");
+        std::thread::sleep(Duration::from_secs(120));
+    }
     let callback = |event| eprintln!("{}", json::progress(&parsed.input, event));
     let members: Option<Arc<dyn dutchman_core::MemberObserver>> =
         std::env::var_os("DUTCHMAN_MEMBER_PROGRESS")
             .map(|_| Arc::new(MemberProgress) as Arc<dyn dutchman_core::MemberObserver>);
-    let report = crate::convert_options_with_observer(
-        &parsed.input,
-        &parsed.output,
-        &parsed.options,
-        !parsed.options.no_clobber,
-        &parsed.options.part_search(),
-        &callback,
-        members,
-    );
+    let checked = std::env::var("DUTCHMAN_CHECKED_OUTPUT")
+        .ok()
+        .and_then(|text| {
+            serde_json::from_str::<dutchman_core::safe_output::CheckedOutput>(&text).ok()
+        });
+    let report = dutchman_core::safe_output::with_checked(&parsed.output, checked.as_ref(), || {
+        crate::convert_options_with_observer(
+            &parsed.input,
+            &parsed.output,
+            &parsed.options,
+            parsed.options.replace,
+            &parsed.options.part_search(),
+            &callback,
+            members,
+        )
+    });
     println!("{report}");
+    #[cfg(debug_assertions)]
+    if std::env::var_os("DUTCHMAN_TEST_EXIT_AFTER_REPORT").is_some() {
+        return Some(ExitCode::from(3));
+    }
     Some(ExitCode::SUCCESS)
 }
 
@@ -383,6 +401,8 @@ impl ConvertOptions {
                     "dxf"
                 } else if self.to == crate::OutputFormat::Fcstd {
                     "fcstd"
+                } else if self.to == crate::OutputFormat::Solidworks {
+                    "solidworks"
                 } else {
                     "freecad"
                 }
@@ -398,6 +418,21 @@ impl ConvertOptions {
         }
         args.push("--part-positions".into());
         args.push(self.effective_part_positions().name().into());
+        args.extend(["--board-mask".into(), self.board_mask.name().into()]);
+        if let Some(name) = &self.board_variant {
+            args.extend(["--board-variant".into(), name.into()]);
+        }
+        for layer in &self.layers {
+            args.extend([
+                "--layer".into(),
+                format!("{}={}", layer.source, layer.role).into(),
+            ]);
+        }
+        args.extend(["--board-bodies".into(), self.board_bodies.name().into()]);
+        if self.copper != dutchman_core::CopperLayers::Outer {
+            args.push("--copper".into());
+            args.push(self.copper.name().into());
+        }
         args.push("--preset".into());
         args.push(self.preset.name().into());
         for (enabled, flag) in [
@@ -405,6 +440,7 @@ impl ConvertOptions {
             (self.no_joints, "--no-joints"),
             (self.no_memory_check, "--no-memory-check"),
             (self.write_replay, "--write-replay"),
+            (self.no_link_record, "--no-link-record"),
         ] {
             if enabled {
                 args.push(flag.into());
@@ -412,6 +448,12 @@ impl ConvertOptions {
         }
         if self.import_only {
             args.push("--import-only".into());
+        }
+        if self.stand_up {
+            args.push("--stand-up".into());
+        }
+        if self.no_stand_up {
+            args.push("--keep-axes".into());
         }
         if let Some(cli) = &self.solidcraft {
             args.push("--solidcraft".into());
@@ -424,8 +466,8 @@ impl ConvertOptions {
         if self.no_verify {
             args.push("--no-verify".into());
         }
-        if self.no_clobber {
-            args.push("--no-clobber".into());
+        if self.replace {
+            args.push("--replace".into());
         }
         args.push("--verify-timeout".into());
         args.push(self.verify_timeout.to_string().into());
@@ -436,6 +478,10 @@ impl ConvertOptions {
 /// The flags that look for a job's part files as `search` says.
 pub(crate) fn search_args(search: &PartSearch) -> Vec<OsString> {
     let mut args = Vec::new();
+    if let Some(folder) = &search.models_dir {
+        args.push("--models-dir".into());
+        args.push(folder.clone().into_os_string());
+    }
     if let Some(project) = &search.project {
         args.push("--project".into());
         args.push(project.clone().into_os_string());
@@ -539,6 +585,7 @@ fn convert_isolated_inner(
         ..limits.clone()
     };
     let limits = &set_limits;
+    let source = crate::link::snapshot(&job.input, options);
     #[cfg(debug_assertions)]
     let test_limits;
     #[cfg(debug_assertions)]
@@ -591,6 +638,15 @@ fn convert_isolated_inner(
     if !left_out.is_empty() {
         mark_left_out(&mut report, &job.input, &left_out, limits);
     }
+    if !options.no_link_record {
+        crate::link::write_for_report(
+            &job.input,
+            &job.output,
+            options,
+            source.as_ref(),
+            &mut report,
+        );
+    }
     drop(copies);
     report
 }
@@ -615,7 +671,8 @@ fn archive_without(input: &Path, design: &str) -> Option<(tempfile::TempDir, Pat
 /// Writes the zip `input` to `out` without its entry `name`, copying every other entry as it
 /// is stored (nothing is decompressed). Whether `name` was there.
 pub(crate) fn without_entry(input: &Path, name: &str, out: &Path) -> zip::result::ZipResult<bool> {
-    let mut source = zip::ZipArchive::new(std::fs::File::open(input)?)?;
+    let mut source =
+        crate::choices::checked_archive(std::fs::File::open(input)?, MAX_READER_MEMBERS)?;
     let mut writer = zip::ZipWriter::new(std::fs::File::create(out)?);
     let mut found = false;
     for index in 0..source.len() {
@@ -711,7 +768,9 @@ pub(crate) fn mark_left_out(
 /// their paths in the archive; empty when it has none or it cannot be read.
 fn users_of(input: &Path, design: &str) -> Vec<String> {
     let read = || -> Option<Value> {
-        let mut archive = zip::ZipArchive::new(std::fs::File::open(input).ok()?).ok()?;
+        let mut archive =
+            crate::choices::checked_archive(std::fs::File::open(input).ok()?, MAX_READER_MEMBERS)
+                .ok()?;
         let entry = archive.by_name("DesignDescription.json").ok()?;
         let mut text = String::new();
         entry.take(16 << 20).read_to_string(&mut text).ok()?;
@@ -772,23 +831,55 @@ fn convert_once(
     log: Option<&crate::diagnostics::Log>,
 ) -> (Value, Option<Option<String>>) {
     let mut options = options.clone();
-    options.no_clobber = !job.replace;
-    let mut command = Command::new(program);
+    options.replace = job.replace;
+    options.layers.clone_from(&job.search.layers);
+    if let Some(layers) = options.file_layers.get(&job.input) {
+        options.layers = layers.clone();
+    }
+    // This process writes the link record, naming the file the job was asked to convert and not
+    // a private copy with a stuck design left out.
+    options.no_link_record = true;
+    // The supervisor owns scratch: a killed worker cannot run TempDir destructors.
+    // Keep this guard until after the child and its output readers have finished.
+    let scratch = match tempfile::Builder::new()
+        .prefix("dutchman-worker-")
+        .tempdir()
+    {
+        Ok(scratch) => scratch,
+        Err(err) => {
+            return (
+                json::failure(
+                    CONVERT,
+                    json::input(&job.input),
+                    &format!("cannot create a temporary conversion folder: {err}. Check free disk space and temporary folder permissions."),
+                ),
+                None,
+            );
+        }
+    };
+    // CREATE_NEW_PROCESS_GROUP lets cancellation reach the worker's children.
+    let mut command = dutchman_core::background_command_with_flags(
+        program,
+        if shutdown.is_some() { 0x0000_0200 } else { 0 },
+    );
     #[cfg(unix)]
     if shutdown.is_some() {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    #[cfg(windows)]
-    if shutdown.is_some() {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
-    }
     // Design events always: they time each design for the stuck-design limit. Names stay in
     // this process; only a diagnostics log, when asked for, records them (hashed).
+    command.env_remove("DUTCHMAN_CHECKED_OUTPUT");
+    if let Some(checked) = &job.checked_output {
+        if let Ok(text) = serde_json::to_string(checked) {
+            command.env("DUTCHMAN_CHECKED_OUTPUT", text);
+        }
+    }
+    for variable in ["TMPDIR", "TMP", "TEMP"] {
+        command.env(variable, scratch.path());
+    }
     command.env("DUTCHMAN_MEMBER_PROGRESS", "1");
-    let child = command
+    command
         .arg(WORKER_ARG)
         .arg(&job.input)
         .arg(&job.output)
@@ -797,8 +888,13 @@ fn convert_once(
         // Kept open while this process lives: the child stops when it closes.
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+        .stderr(Stdio::piped());
+    dutchman_core::activity::pass_on(&mut command);
+    let child = dutchman_core::activity::Process::from_spawn(
+        spawn_retrying(&mut command),
+        program,
+        "convert the design",
+    );
     let mut child = match child {
         Ok(child) => child,
         Err(err) => {
@@ -809,7 +905,7 @@ fn convert_once(
                     &format!("cannot start the converter: {err}"),
                 ),
                 None,
-            )
+            );
         }
     };
     // Dropped when this conversion ends, or with this process if it ends first.
@@ -827,10 +923,12 @@ fn convert_once(
                 text
             })
         });
+        let tail = Arc::new(Mutex::new(Vec::new()));
         let stderr = child.stderr.take().map(|err| {
             let stage = Arc::clone(&stage);
             let reading = Arc::clone(&reading);
-            scope.spawn(move || follow_stages(err, &stage, &reading, on_progress, log))
+            let tail = Arc::clone(&tail);
+            scope.spawn(move || follow_stages(err, &stage, &reading, on_progress, log, &tail))
         });
 
         let stopped = supervise(
@@ -848,10 +946,9 @@ fn convert_once(
         }
         let at = stage.lock().map_or(Stage::Input, |stage| *stage);
         let fail = |message: String| {
-            if at == Stage::Write {
-                // Stopped while writing: what is there is not a whole design.
-                let _ = std::fs::remove_file(&job.output);
-            }
+            // A design is written whole or not at all (a temporary file moved into place), so
+            // a child stopped while writing leaves nothing at the output to remove; a file
+            // there is never this run's to delete.
             json::failure_at(
                 CONVERT,
                 json::input(&job.input),
@@ -860,6 +957,15 @@ fn convert_once(
                 upstream_of(at),
             )
         };
+        // The same, with the kind of stop and its reason code named.
+        let fail_as = |kind: &str, code: String, message: String| {
+            let mut report = fail(message);
+            if let Some(error) = report.get_mut("error").and_then(Value::as_object_mut) {
+                error.insert("kind".into(), json!(kind));
+                error.insert("code".into(), json!(code));
+            }
+            report
+        };
         let stuck = match &stopped {
             Stopped::Stuck(design) => Some(design.clone()),
             _ => None,
@@ -867,10 +973,20 @@ fn convert_once(
         let report = match stopped {
             Stopped::Exited(status) => match serde_json::from_str::<Value>(text.trim()) {
                 Ok(report) if report.is_object() => report,
-                _ => fail(format!(
-                    "the converter stopped unexpectedly while at the {} stage ({status})",
-                    at.id()
-                )),
+                _ => {
+                    let printed = tail.lock().map(|tail| tail.clone()).unwrap_or_default();
+                    let failed_design = reading
+                        .lock()
+                        .ok()
+                        .and_then(|reading| reading.failed_design.clone());
+                    let (code, mut message) = describe_exit(status, &printed, at);
+                    if let Some(design) = failed_design {
+                        message.push_str(&format!(
+                            "; a design inside the archive could not be read: {design}"
+                        ));
+                    }
+                    fail_as("worker_exit", code, message)
+                }
             },
             Stopped::Stuck(design) => {
                 let ran = limit_phrase(limits.design);
@@ -878,48 +994,159 @@ fn convert_once(
                     "; to give it longer, set {DESIGN_LIMIT_ENV} to more minutes (0 for no \
                      limit) and convert again"
                 );
-                fail(match design {
-                    Some(design) => format!(
-                        "stopped reading the design \"{design}\": it ran past {ran}, Dutchman's \
+                fail_as(
+                    "stuck_design",
+                    "design_limit".into(),
+                    match design {
+                        Some(design) => format!(
+                            "stopped reading the design \"{design}\": it ran past {ran}, Dutchman's \
                          limit for one design{raise}"
-                    ),
-                    None => format!(
-                        "stopped: a design ran past {ran} while at the {} stage, Dutchman's \
+                        ),
+                        None => format!(
+                            "stopped: a design ran past {ran} while at the {} stage, Dutchman's \
                          limit for one design{raise}",
-                        at.id()
-                    ),
-                })
+                            at.id()
+                        ),
+                    },
+                )
             }
-            Stopped::TimedOut => fail(format!(
-                "stopped after {} s, Dutchman's limit for one file, while at the {} stage",
-                limits.timeout.as_secs(),
-                at.id()
-            )),
-            Stopped::Cancelled => fail(format!("{CANCELLED} while at the {} stage", at.id())),
-            Stopped::Shutdown => fail(format!("{SHUTDOWN_STOPPED} while at the {} stage", at.id())),
-            Stopped::OverMemory(bytes) => fail(format!(
-            "stopped when it held {} MB, over Dutchman's limit of {} MB for one file, while at \
+            Stopped::TimedOut => fail_as(
+                "timed_out",
+                "file_timeout".into(),
+                format!(
+                    "stopped after {} s, Dutchman's limit for one file, while at the {} stage",
+                    limits.timeout.as_secs(),
+                    at.id()
+                ),
+            ),
+            Stopped::Cancelled => fail_as(
+                "canceled",
+                "canceled".into(),
+                format!("{CANCELLED} while at the {} stage", at.id()),
+            ),
+            Stopped::Shutdown => fail_as(
+                "canceled",
+                "shutdown".into(),
+                format!("{SHUTDOWN_STOPPED} while at the {} stage", at.id()),
+            ),
+            Stopped::OverMemory(bytes) => fail_as(
+                "out_of_memory",
+                "memory_limit".into(),
+                format!(
+                    "stopped when it held {} MB, over Dutchman's limit of {} MB for one file, while at \
              the {} stage",
-            bytes >> 20,
-            limits.max_memory.unwrap_or(0) >> 20,
-            at.id()
-        )),
-            Stopped::LowMemory(message) => {
-                fail(format!("{message}, while at the {} stage", at.id()))
-            }
-            Stopped::Lost(err) => fail(format!("lost track of the converter: {err}")),
+                    bytes >> 20,
+                    limits.max_memory.unwrap_or(0) >> 20,
+                    at.id()
+                ),
+            ),
+            Stopped::LowMemory(message) => fail_as(
+                "out_of_memory",
+                "low_memory".into(),
+                format!("{message}, while at the {} stage", at.id()),
+            ),
+            Stopped::Lost(err) => fail_as(
+                "worker_exit",
+                "lost".into(),
+                format!("lost track of the converter: {err}"),
+            ),
         };
         (report, stuck)
     })
+}
+
+/// Names how a child ended without a report: the reason code and the sentence for the user.
+/// `printed` is what it wrote to stderr as it stopped.
+fn describe_exit(
+    status: std::process::ExitStatus,
+    printed: &[String],
+    at: Stage,
+) -> (String, String) {
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal()
+    };
+    #[cfg(not(unix))]
+    let signal: Option<i32> = None;
+    let panic = printed
+        .iter()
+        .position(|line| line.contains("panicked at"))
+        .and_then(|at| printed.get(at + 1).or_else(|| printed.get(at)))
+        .map(|line| line.trim().to_owned());
+    let stage = at.id();
+    if let Some(signal) = signal {
+        let (name, why) = match signal {
+            9 => ("SIGKILL", ": likely out of memory"),
+            6 => ("SIGABRT", ": it aborted"),
+            11 => ("SIGSEGV", ": it crashed"),
+            15 => ("SIGTERM", ": it was told to stop"),
+            _ => ("", ""),
+        };
+        let named = if name.is_empty() {
+            String::new()
+        } else {
+            format!(" {name}")
+        };
+        let advice = if signal == 15 {
+            ""
+        } else {
+            "the converter stopped unexpectedly; try --max-memory or report it. "
+        };
+        return (
+            format!("signal_{signal}"),
+            format!(
+                "{advice}the converter stopped unexpectedly (signal {signal}{named}{why}) while at the                  {stage} stage"
+            ),
+        );
+    }
+    if let Some(message) = panic {
+        return (
+            "panic".to_owned(),
+            format!(
+                "the converter stopped unexpectedly (a bug in Dutchman: it panicked: {message})                  while at the {stage} stage"
+            ),
+        );
+    }
+    match status.code() {
+        Some(0) => (
+            "no_report".to_owned(),
+            format!("the converter exited without writing a report, while at the {stage} stage"),
+        ),
+        Some(code) => {
+            let said = printed
+                .last()
+                .map(|line| format!(": {}", line.trim()))
+                .unwrap_or_default();
+            let advice = if printed.is_empty() {
+                "the converter stopped unexpectedly; try --max-memory or report it. "
+            } else {
+                ""
+            };
+            (
+                format!("exit_{code}"),
+                format!(
+                    "{advice}the converter stopped unexpectedly (exit code {code}, no report{said}) while \
+                     at the {stage} stage"
+                ),
+            )
+        }
+        None => (
+            "no_report".to_owned(),
+            format!("the converter stopped unexpectedly ({status}) while at the {stage} stage"),
+        ),
+    }
 }
 
 /// What the child is reading, from its stage marks and design events: the clock behind the
 /// stuck-design limit restarts at every stage change and every design start or finish.
 struct Reading {
     stage: Stage,
-    design: Option<String>,
+    /// The designs being read, oldest first, each with its start. A parallel archive read has
+    /// several at once; the oldest is the one a stop names.
+    designs: Vec<(String, Instant)>,
     since: Instant,
-    /// When this design (or this stage, before any design) began; progress does not move it.
+    /// When this stage began, or the last design finished; progress does not move it.
     began: Instant,
     /// A Fusion archive: its preparation before the first design (a whole-archive read that took
     /// 54 minutes on a 396 MB archive, memory moving throughout) is not one design, so the
@@ -928,17 +1155,20 @@ struct Reading {
     archive: bool,
     /// The memory the child held when the clock last restarted.
     held: Option<u64>,
+    /// The last design inside an archive the child reported as failed.
+    failed_design: Option<String>,
 }
 
 impl Reading {
     fn new(archive: bool) -> Self {
         Self {
             stage: Stage::Input,
-            design: None,
+            designs: Vec::new(),
             since: Instant::now(),
             began: Instant::now(),
             archive,
             held: None,
+            failed_design: None,
         }
     }
 
@@ -967,20 +1197,35 @@ impl Reading {
         }
     }
 
-    fn design(&mut self, design: Option<String>) {
-        self.design = design;
+    /// A design started: it gets the ceiling from now. A repeated start of a design still
+    /// being read restarts it.
+    fn start(&mut self, design: &str) {
         self.since = Instant::now();
-        self.began = self.since;
+        self.designs.retain(|(name, _)| name != design);
+        if self.designs.len() < MAX_DESIGNS_READ_AT_ONCE {
+            self.designs.push((design.to_owned(), self.since));
+        }
+    }
+
+    /// A design finished or failed.
+    fn end(&mut self, design: &str) {
+        self.since = Instant::now();
+        self.designs.retain(|(name, _)| name != design);
+        if self.designs.is_empty() {
+            self.began = self.since;
+        }
     }
 
     /// The design read past `limit` with no progress, or past [`CEILING_TIMES`] the limit in
     /// all (`Some(None)` when none is named).
     fn stuck(&self, limit: Duration) -> Option<Option<String>> {
         let reading = matches!(self.stage, Stage::Decode | Stage::Project);
-        let ceiling = !self.archive || self.design.is_some();
+        let oldest = self.designs.first();
+        let ceiling = !self.archive || oldest.is_some();
+        let began = oldest.map_or(self.began, |(_, start)| *start);
         let over = self.since.elapsed() > limit
-            || (ceiling && self.began.elapsed() > limit.saturating_mul(CEILING_TIMES));
-        (reading && over).then(|| self.design.clone())
+            || (ceiling && began.elapsed() > limit.saturating_mul(CEILING_TIMES));
+        (reading && over).then(|| oldest.map(|(name, _)| name.clone()))
     }
 }
 
@@ -1000,6 +1245,7 @@ fn follow_stages(
     reading: &Mutex<Reading>,
     on_progress: &(dyn Fn(dutchman_core::ProgressEvent) + Send + Sync),
     log: Option<&crate::diagnostics::Log>,
+    tail: &Mutex<Vec<String>>,
 ) {
     use std::io::BufRead;
     for line in std::io::BufReader::new(stream).lines() {
@@ -1008,8 +1254,12 @@ fn follow_stages(
             if let Ok(mut reading) = reading.lock() {
                 if let Some(design) = record.get("dutchman_member").and_then(Value::as_str) {
                     match record.get("event").and_then(Value::as_str) {
-                        Some("start") => reading.design(Some(design.to_owned())),
-                        Some("finish" | "fail") => reading.design(None),
+                        Some("start") => reading.start(design),
+                        Some("finish") => reading.end(design),
+                        Some("fail") => {
+                            reading.failed_design = Some(design.to_owned());
+                            reading.end(design);
+                        }
                         _ => {}
                     }
                 } else if record.get("dutchman_phase").is_some()
@@ -1094,6 +1344,13 @@ fn follow_stages(
             continue;
         }
         let Some(id) = line.strip_prefix(STAGE_MARK) else {
+            // Not a protocol line: what the child printed as it stopped, such as a panic.
+            if let Ok(mut tail) = tail.lock() {
+                tail.push(line.chars().take(300).collect());
+                if tail.len() > 6 {
+                    tail.remove(0);
+                }
+            }
             continue;
         };
         if let (Some(found), Ok(mut stage)) = (
@@ -1130,7 +1387,7 @@ enum Stopped {
 
 /// Waits for `child`, stopping it when it runs past `limits`.
 fn supervise(
-    child: &mut Child,
+    child: &mut Process,
     limits: &Limits,
     reading: &Mutex<Reading>,
     watch_memory: bool,
@@ -1215,11 +1472,11 @@ fn supervise(
     }
 }
 
-pub(crate) fn stop(child: &mut Child) {
+pub(crate) fn stop(child: &mut Process) {
     // Include kernels started by a worker, retaining the parent's normal signal group.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(processes) = process_tree(child.id()) {
-        let _ = Command::new("kill")
+        let _ = dutchman_core::background_command("kill")
             .arg("-KILL")
             .args(processes.into_iter().map(|(pid, _)| pid.to_string()))
             .stdin(Stdio::null())
@@ -1228,8 +1485,7 @@ pub(crate) fn stop(child: &mut Child) {
             .status();
     }
     #[cfg(windows)]
-    let _ = Command::new("taskkill")
-        .hide_console_window()
+    let _ = dutchman_core::background_command("taskkill")
         .args(["/PID", &child.id().to_string(), "/T", "/F"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1332,6 +1588,39 @@ pub(crate) fn resident_tree_bytes(pid: u32) -> Option<u64> {
     resident_bytes(pid)
 }
 
+/// Starts `command`, trying again a few times when the system says the program file is still
+/// open for writing ("text file busy"). Another thread forking at the wrong moment can hold a
+/// just-written program's write handle for an instant; the file is ready a moment later.
+pub(crate) fn spawn_retrying(command: &mut Command) -> std::io::Result<Child> {
+    // Doubling waits from 10 ms, about 2.5 s in all: on a loaded machine the other thread's child
+    // can take far longer than a few milliseconds to reach exec and drop the handle.
+    const TRIES: u32 = 9;
+    let mut attempt = 1;
+    loop {
+        match command.spawn() {
+            Err(err) if attempt < TRIES && is_text_file_busy(&err) => {
+                std::thread::sleep(Duration::from_millis(10 << (attempt - 1)));
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// ETXTBSY: the program file is open for writing somewhere.
+fn is_text_file_busy(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        // 26 on Linux and macOS alike.
+        err.raw_os_error() == Some(26)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
 /// The memory process `pid` holds, in bytes, when it can be measured.
 #[cfg(target_os = "linux")]
 pub(crate) fn resident_bytes(pid: u32) -> Option<u64> {
@@ -1344,7 +1633,7 @@ pub(crate) fn resident_bytes(pid: u32) -> Option<u64> {
 /// The memory process `pid` holds, in bytes, when it can be measured.
 #[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) fn resident_bytes(pid: u32) -> Option<u64> {
-    let out = Command::new("ps")
+    let out = dutchman_core::background_command("ps")
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1358,8 +1647,7 @@ pub(crate) fn resident_bytes(pid: u32) -> Option<u64> {
 #[cfg(windows)]
 pub(crate) fn resident_bytes(pid: u32) -> Option<u64> {
     // `"name","pid","session","#","12,345 K"`
-    let out = Command::new("tasklist")
-        .hide_console_window()
+    let out = dutchman_core::background_command("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1388,9 +1676,9 @@ mod tree_tests {
     #[test]
     fn a_worker_limit_counts_and_stops_its_kernel_children() {
         use std::os::unix::process::CommandExt;
-        let mut command = Command::new("bash");
+        let mut command = dutchman_core::background_command("bash");
         command.args(["-c", "sleep 30 & wait"]).process_group(0);
-        let mut child = command.spawn().unwrap();
+        let mut child = Process::started(command.spawn().unwrap(), Path::new("bash"), "test");
         // The child appears, and then gains memory, some time after the spawn.
         let deadline = Instant::now() + Duration::from_secs(10);
         let counted = loop {
@@ -1445,6 +1733,7 @@ mod classification_tests {
             &Mutex::new(Reading::new(false)),
             &|_| {},
             Some(&log),
+            &Mutex::new(Vec::new()),
         );
         drop(log);
         let text = std::fs::read_to_string(path).unwrap();
@@ -1592,15 +1881,15 @@ mod left_out_tests {
         let none = Duration::ZERO;
         assert_eq!(reading.stuck(none), None);
         reading.stage(Stage::Decode);
-        std::thread::sleep(Duration::from_millis(5));
+        reading.since = Instant::now() - Duration::from_secs(1);
         assert_eq!(reading.stuck(none), Some(None));
-        reading.design(Some("Part.f3d".into()));
+        reading.start("Part.f3d");
         assert_eq!(reading.stuck(Duration::from_secs(60)), None);
-        std::thread::sleep(Duration::from_millis(5));
+        reading.since = Instant::now() - Duration::from_secs(1);
         assert_eq!(reading.stuck(none), Some(Some("Part.f3d".into())));
         // Memory that moves is work, not a stuck design; a small wobble is not.
         reading.memory(1 << 30);
-        std::thread::sleep(Duration::from_millis(5));
+        reading.since = Instant::now() - Duration::from_secs(1);
         reading.memory((1 << 30) + (1 << 20));
         assert!(reading.stuck(Duration::from_millis(2)).is_some());
         reading.memory(2 << 30);
@@ -1611,59 +1900,337 @@ mod left_out_tests {
 
     #[test]
     fn a_design_that_keeps_moving_memory_still_stops_at_three_times_the_limit() {
-        // Long against the loop's 5 ms sleeps: a busy CI runner can stretch one sleep past a few
-        // tens of ms, which would read as "no progress" and stop an archive that is still moving.
-        let limit = Duration::from_millis(250);
+        let limit = Duration::from_secs(60);
         let mut reading = Reading::new(false);
         reading.stage(Stage::Decode);
-        reading.design(Some("Runaway.f3d".into()));
-        let began = Instant::now();
-        let mut bytes = 1u64 << 30;
-        // Memory grows past the progress mark every few ms, as a runaway allocation would.
-        let stopped = loop {
-            bytes += PROGRESS_BYTES;
-            reading.memory(bytes);
-            if let Some(design) = reading.stuck(limit) {
-                break (design, began.elapsed());
-            }
-            assert!(began.elapsed() < Duration::from_secs(5), "never stopped");
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert_eq!(stopped.0.as_deref(), Some("Runaway.f3d"));
-        assert!(stopped.1 >= limit * 3, "{:?}", stopped.1);
-        // A new design starts its own allowance.
-        reading.design(Some("Next.f3d".into()));
+        reading.start("Runaway.f3d");
+        reading.memory(1 << 30);
+        // Move only the stored clock: scheduling cannot masquerade as stalled memory.
+        reading.designs[0].1 = Instant::now() - limit * 2;
+        reading.memory((1 << 30) + PROGRESS_BYTES);
+        assert_eq!(reading.stuck(limit), None);
+        reading.designs[0].1 = Instant::now() - limit * 4;
+        reading.memory((1 << 30) + PROGRESS_BYTES * 2);
+        assert_eq!(reading.stuck(limit), Some(Some("Runaway.f3d".into())));
+        reading.end("Runaway.f3d");
+        reading.start("Next.f3d");
         assert_eq!(reading.stuck(limit), None);
 
-        // An archive's preparation before its first design, memory moving all the while, runs
-        // past the ceiling without being stopped (a 396 MB archive took 54 minutes); a single
-        // file's decode does not get that pass.
         for archive in [true, false] {
             let mut reading = Reading::new(archive);
             reading.stage(Stage::Decode);
-            let began = Instant::now();
-            let mut bytes = 1u64 << 30;
-            while began.elapsed() < limit * 4 {
-                bytes += PROGRESS_BYTES;
-                reading.memory(bytes);
-                if !archive && reading.stuck(limit).is_some() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert_eq!(
-                reading.stuck(limit).is_some(),
-                !archive,
-                "archive={archive}: {:?}",
-                began.elapsed()
-            );
+            reading.began = Instant::now() - limit * 4;
+            reading.memory(1 << 30);
+            reading.memory((1 << 30) + PROGRESS_BYTES);
+            assert_eq!(reading.stuck(limit).is_some(), !archive);
             if archive {
-                // Its first design gets the ceiling from the moment it starts.
-                reading.design(Some("Heavy.f3d".into()));
-                std::thread::sleep(limit * 3 + Duration::from_millis(10));
-                reading.memory(bytes + PROGRESS_BYTES);
+                reading.start("Heavy.f3d");
+                reading.designs[0].1 = Instant::now() - limit * 4;
+                reading.memory((1 << 30) + PROGRESS_BYTES * 2);
                 assert_eq!(reading.stuck(limit), Some(Some("Heavy.f3d".into())));
             }
         }
+    }
+
+    #[test]
+    fn designs_read_at_once_keep_their_own_allowance() {
+        let limit = Duration::from_secs(60);
+        let mut reading = Reading::new(true);
+        reading.stage(Stage::Decode);
+        reading.start("Slow.f3d");
+        reading.designs[0].1 = Instant::now() - limit * 4;
+        reading.start("Quick.f3d");
+        reading.end("Quick.f3d");
+        reading.progress();
+        assert_eq!(reading.stuck(limit), Some(Some("Slow.f3d".into())));
+        reading.end("Slow.f3d");
+        assert_eq!(reading.stuck(limit), None);
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod spawn_retry_tests {
+    use super::*;
+
+    /// Test helper: writes an executable script so its write handle is closed before any exec.
+    #[allow(clippy::unwrap_used)]
+    pub(crate) fn write_script(path: &Path, contents: &str) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(contents.as_bytes()).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A program still open for writing cannot start; it starts once the writer lets go.
+    #[test]
+    fn a_program_busy_for_an_instant_still_starts() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("busy-worker");
+        write_script(&program, "#!/bin/sh\nexit 0\n");
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&program)
+            .unwrap();
+        writer.write_all(b"# more\n").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            drop(writer);
+        });
+        let mut child = spawn_retrying(&mut dutchman_core::background_command(&program)).unwrap();
+        assert!(child.wait().unwrap().success());
+        release.join().unwrap();
+    }
+
+    /// Any other failure is reported at once, without retrying.
+    #[test]
+    fn a_missing_program_fails_at_once() {
+        let err = spawn_retrying(&mut dutchman_core::background_command(
+            "/nonexistent/dutchman-worker",
+        ))
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod output_kept_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+    use std::io::Write as _;
+
+    /// A child that runs `body` (a shell script; `$2` is the input, `$3` the output).
+    fn fake_child(dir: &Path, body: &str) -> PathBuf {
+        let path = dir.join("fake-child.sh");
+        super::spawn_retry_tests::write_script(&path, &format!("#!/bin/sh\n{body}\n"));
+        path
+    }
+
+    fn job(input: &Path, output: &Path) -> Job {
+        Job {
+            checked_output: None,
+            project_files: None,
+            fallback: None,
+            input: input.to_path_buf(),
+            output: output.to_path_buf(),
+            replace: false,
+            requested: None,
+            planned_output: None,
+            search: PartSearch::default(),
+        }
+    }
+
+    fn limits(timeout_ms: u64, design_ms: Option<u64>) -> Limits {
+        Limits {
+            timeout: Duration::from_millis(timeout_ms),
+            max_memory: None,
+            design: design_ms.map(Duration::from_millis),
+        }
+    }
+
+    fn run(program: &Path, job: &Job, limits: &Limits) -> Value {
+        let options = ConvertOptions {
+            no_memory_check: true,
+            ..ConvertOptions::default()
+        };
+        convert_isolated(program, job, &options, limits)
+    }
+
+    #[test]
+    fn temporary_folders_are_removed_after_a_worker_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("scratch-path");
+        let output = dir.path().join("out.sc");
+        let program = fake_child(
+            dir.path(),
+            &format!(
+                "printf '%s' \"$TMPDIR\" > \"$2\"\nmkdir \"$TMPDIR/unzip\"\n\
+                 printf private > \"$TMPDIR/unzip/member\"\n{WRITE_STAGE}\nsleep 30"
+            ),
+        );
+        let report = run_until_write_stage(&program, &job(&input, &output));
+        assert_eq!(report["ok"], false);
+        let scratch = std::fs::read_to_string(input).unwrap();
+        assert!(!scratch.is_empty());
+        assert!(
+            !Path::new(&scratch).exists(),
+            "worker scratch left: {scratch}"
+        );
+    }
+
+    /// The progress line a fake child prints when it reaches the write stage.
+    const WRITE_STAGE: &str = "echo '{\"schema\":\"dutchman.progress/1\",\"stage\":\"write\",\
+        \"elapsed_ms\":0,\"designs_read\":0,\"designs_total\":null,\"heartbeat\":false}' >&2";
+
+    /// Runs the child and stops it as soon as it reports the write stage. The time limit is only
+    /// a backstop, so a busy machine can't stop the child before it gets there.
+    fn run_until_write_stage(program: &Path, job: &Job) -> Value {
+        let options = ConvertOptions {
+            no_memory_check: true,
+            ..ConvertOptions::default()
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        convert_isolated_with_stop(
+            program,
+            job,
+            &options,
+            &limits(120_000, None),
+            Some(StopSignal::Cancel(&stop)),
+            &|event| {
+                if event.stage == dutchman_core::Stage::Write {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            },
+        )
+    }
+
+    #[test]
+    fn a_child_stopped_after_a_complete_write_leaves_the_design() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.step");
+        let output = dir.path().join("out.sc");
+        std::fs::write(&input, "x").unwrap();
+        // The child finishes its write, says it is in the write stage, and then hangs. The stop
+        // is requested when that stage is reported, not after a guessed time, so a busy machine
+        // cannot stop the child before it has written.
+        let program = fake_child(
+            dir.path(),
+            &format!("printf finished > \"$3\"\n{WRITE_STAGE}\nsleep 30"),
+        );
+        let report = run_until_write_stage(&program, &job(&input, &output));
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["error"]["stage"], "write");
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "finished");
+    }
+
+    #[test]
+    fn a_child_stopped_before_writing_leaves_a_file_already_at_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.step");
+        let output = dir.path().join("out.sc");
+        std::fs::write(&input, "x").unwrap();
+        std::fs::write(&output, "someone else's").unwrap();
+        // As above, the stop comes when the child reports the write stage, not after a guess.
+        let program = fake_child(dir.path(), &format!("{WRITE_STAGE}\nsleep 30"));
+        let report = run_until_write_stage(&program, &job(&input, &output));
+        assert_eq!(report["error"]["stage"], "write");
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "someone else's");
+    }
+
+    #[test]
+    fn the_retry_after_a_stuck_design_leaves_a_file_already_at_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.f3z");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&input).unwrap());
+        for name in ["a.f3d", "b.f3d"] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"design").unwrap();
+        }
+        zip.finish().unwrap();
+        let output = dir.path().join("out.sc");
+        std::fs::write(&output, "someone else's").unwrap();
+        let count = dir.path().join("runs");
+        // First run: stuck reading design a. Second run: stopped in the write stage.
+        let program = fake_child(
+            dir.path(),
+            &format!(
+                "if [ ! -e '{count}' ]; then\n touch '{count}'\n \
+                 echo 'dutchman-stage: decode' >&2\n \
+                 echo '{{\"dutchman_member\":\"a.f3d\",\"event\":\"start\"}}' >&2\n \
+                 sleep 30\nfi\necho 'dutchman-stage: write' >&2\nsleep 30",
+                count = count.display()
+            ),
+        );
+        let report = run(&program, &job(&input, &output), &limits(8000, Some(300)));
+        assert_eq!(report["error"]["stage"], "write");
+        assert!(count.exists());
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "someone else's");
+    }
+
+    #[test]
+    fn a_retry_that_finished_its_write_before_it_was_stopped_leaves_the_design() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.f3z");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&input).unwrap());
+        for name in ["a.f3d", "b.f3d"] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"design").unwrap();
+        }
+        zip.finish().unwrap();
+        let output = dir.path().join("out.sc");
+        let count = dir.path().join("runs");
+        let program = fake_child(
+            dir.path(),
+            &format!(
+                "if [ ! -e '{count}' ]; then\n touch '{count}'\n \
+                 echo 'dutchman-stage: decode' >&2\n \
+                 echo '{{\"dutchman_member\":\"a.f3d\",\"event\":\"start\"}}' >&2\n \
+                 sleep 30\nfi\nprintf finished > \"$3\"\n\
+                 echo 'dutchman-stage: write' >&2\nsleep 30",
+                count = count.display()
+            ),
+        );
+        let report = run(&program, &job(&input, &output), &limits(8000, Some(300)));
+        assert_eq!(report["error"]["stage"], "write");
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "finished");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod model_folder_tests {
+    #[test]
+    fn worker_preserves_model_folder_as_one_argument() {
+        let options = crate::ConvertOptions {
+            models_dir: Some("/tmp/demo/My models".into()),
+            ..Default::default()
+        };
+        let mut jobs = vec![crate::batch::Job {
+            checked_output: None,
+            project_files: None,
+            fallback: None,
+            input: "board.kicad_pcb".into(),
+            output: "board.solidcraft".into(),
+            replace: false,
+            requested: None,
+            planned_output: None,
+            search: Default::default(),
+        }];
+        crate::batch::prepare_options(&mut jobs, &options);
+        assert_eq!(jobs.first().unwrap().search.models_dir, options.models_dir);
+        let search = dutchman_core::PartSearch {
+            models_dir: Some("/tmp/demo/My models".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::search_args(&search),
+            vec![
+                std::ffi::OsString::from("--models-dir"),
+                std::ffi::OsString::from("/tmp/demo/My models")
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod directory_limit_tests {
+    use super::*;
+
+    #[test]
+    fn refuses_huge_directory_count() {
+        let bytes = crate::choices::huge_directory_count();
+        let folder = tempfile::tempdir().unwrap();
+        let input = folder.path().join("project.zip");
+        let output = folder.path().join("out.zip");
+        std::fs::write(&input, bytes).unwrap();
+        let error = without_entry(&input, "part", &output).unwrap_err();
+        assert!(error.to_string().contains("limit"));
+        assert!(!output.exists());
     }
 }

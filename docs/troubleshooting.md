@@ -10,7 +10,7 @@ report (replace `part.f3d` with your file or folder):
 dutchman convert-all --out-dir converted --report-anon report-anon.json part.f3d
 ```
 
-In the desktop app, **GitHub issue** in **Is there a problem? Is something missing?**
+In the desktop app, **File a GitHub issue ↗** in **Is there a problem? Is something missing?**
 does this for you. Review
 `report-anon.json`, then paste it into the
 [**A file didn't convert**](https://github.com/dutchman-cad/dutchman/issues/new?template=file-did-not-convert.yml)
@@ -38,16 +38,28 @@ and requested reports.
 | `x.step: output must be a .sc file` | Name the output `something.sc`. |
 | `a.txt: Dutchman does not convert this kind of file. It converts …` | Choose one of the formats listed by `dutchman formats`. STEP exchange files convert too. |
 | `Dutchman doesn't convert IGES yet: open it in SolidCraft directly (File > Import).` | Open the `.igs` or `.iges` file in SolidCraft using File > Import. |
-| `… reading geometry is not supported yet. Export a STEP file and convert that instead.` | The format is recognised, but its reader has no geometry path yet. Export STEP from the program that made the design and convert that. |
+| `… reading geometry is not supported yet. Export a STEP file and convert that instead.` | The format is recognized, but its reader has no geometry path yet. Export STEP from the program that made the design and convert that. |
 | `cannot read this design: its contents are inventor data, not Fusion archive (.f3d); rename it to match` | The file's extension does not match its contents. Rename it with the right extension. |
 | `cannot read this design: no geometry could be read from this Fusion archive (.f3d) file` | The file holds no geometry Dutchman can read yet, for example a design saved without bodies, or one whose geometry is stored in a form cadmpeg does not read yet. |
+| `This export is incomplete: it holds the design's structure and references to N other design files … but no solid geometry (the Breps part is missing from the file)` | A Fusion .f3d that opens as an archive but has no geometry part: Fusion wrote the design's structure and links to other designs, and not their contents (it often fails to open in Fusion too). Re-export it from Fusion with File > Export > .f3d (with every linked design open and saved), or export the .f3z, which carries the linked designs. The JSON error keeps `"kind": "decode"`, adds `"cause": "empty_export"` and has the stage `input`. |
+| `This export is incomplete: the file ends early (its zip end record is missing …)` | A copy or download cut the .f3d short. Dutchman converts the parts that are whole and reports the loss; the missing end means later parts, usually the geometry, are gone. Copy or export the file again. |
+| `This export is incomplete: the file ends early, before any design part could be read from it …` | A copy or download cut the .f3d off before the first design part was whole, so nothing could be converted. The exit code is 1 and no design is written. Export the file again from Fusion, or copy the original again. |
+| `This STEP file contains no shapes: it has a product but no solids, surfaces, or curves, so the program that wrote it exported an empty design. …` | The STEP text is well formed but holds no geometry at all, for example a design with only sketches or dimensions, or one whose bodies are meshes (STEP export leaves meshes out: turn them into solid bodies first, in Fusion Mesh > Modify > Convert Mesh, or open an STL export in SolidCraft directly; Dutchman does not read Fusion mesh bodies yet). Add bodies in the program that wrote it and export again. The JSON error keeps `"kind": "decode"`, adds `"cause": "empty_export"` and has the stage `input` (the file itself), so anonymous reports do not count it as a reader failure. A STEP file without writable solids or surfaces asks you to export solid bodies or surfaces instead. |
+| `This Rhino file looks incomplete; open the original in Rhino and save it again.` | Open the original `.3dm` in Rhino, save it again, and convert the new copy. The message also keeps cadmpeg’s underlying cause for diagnosis. |
 | `cannot read this design: malformed container: …` | Download or copy the file again, or check its extension. If the original opens in the program that made it, use the anonymous reporting route above. |
 | `cannot convert this design: the model has no solids or surfaces SolidCraft can import` | The file was read but held nothing SolidCraft can hold as a solid or surface: no body, or no face whose bounds can be written. When only some faces of a body can be bounded, those faces convert as surfaces and the report lists the rest. |
 | `missing.f3d: No such file or directory (os error 2)` | Check the path. |
 | `part.f3d: the file is … bytes, over Dutchman's 1073741824-byte limit` | Dutchman opens files up to 1 GiB. |
 | `history: …; unverified: …` | Not an error: the history was written without the SolidCraft check. Install `solidcraft-cli`, or point `--solidcraft` or `SOLIDCRAFT_CLI` at it, and convert again. |
 | `history: …; unverified: no solidcraft-cli found …` | Dutchman looked for `solidcraft-cli` in `SOLIDCRAFT_CLI`, `PATH`, beside `dutchman` and the SolidCraft install folders and found none. `SOLIDCRAFT_CLI` is an environment variable holding the full path of the `solidcraft-cli` to use; the search order is in [How Dutchman finds SolidCraft](desktop.md#how-dutchman-finds-solidcraft). The JSON report's `solidcraft.search` lists each place tried. |
-| `history: flattened: replay differs (…)` | Not an error: the history did not rebuild the same shape in SolidCraft. A retained editable timeline is hidden beside the imported final shape when possible. `--no-verify` keeps the history, unchecked. |
+| `history: flattened: replay differs (…)` | Not an error: the history did not rebuild the same shape in SolidCraft. The editable features that did replay are kept, followed by a Remove of their bodies and one Import of the rest of the design, when possible. `--no-verify` keeps the history, unchecked. |
+
+## Windows: "VCRUNTIME140.dll was not found"
+
+Dutchman 0.4.0 on Windows needs Microsoft's Visual C++ runtime. Update to Dutchman 0.4.1 or newer,
+which starts without it, or install the free
+[Visual C++ Redistributable 2015-2022 (x64)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+and start Dutchman again. See [Windows: the installer](install.md#vcruntime140dll-was-not-found).
 
 ## A large file takes hours, runs out of memory, or fails in one part
 
@@ -68,7 +80,7 @@ dutchman diagnose --make-report small.f3d --out findings     # one zip and a pre
 ```
 
 `--narrow` finds the failing part and the first feature it fails at, and records the failure's
-signature (kind of feature, options, profile shape, error code; never names, paths or real
+signature (kind of feature, options, profile shape, error code; never names, paths, or real
 dimensions). `findings/diagnose/kit/next-steps.md` tells you what to rebuild. `--same-failure`
 says whether your small file fails the same way, and `--make-report` gathers the report.
 Nothing is sent: the zip stays on your machine until you send it. See
@@ -90,6 +102,12 @@ or not the history is checked, so it also works with `--no-verify`. Delete the c
 the feature you want to look at, or keep only one pair, and run it again to see the bodies at
 that step. `convert-all --write-replay` writes one script per `.sc` design.
 
+When SolidCraft refuses a feature while Dutchman checks the history, the design leaves that
+feature out, so the script would end without it. Dutchman then adds the refused feature's
+command as the script's last step (for example `solid.fillet`, with the edges and radius
+SolidCraft was given), with a `note` field that starts `refused by SolidCraft:` and gives the
+reason. Run the script with `--allow-errors` and that last step shows the refusal again.
+
 A `.sc` design is a ZIP archive. `document.json` holds the design (its features, sketches and
 parameters) and `blobs/*.step` the imported shapes. Any ZIP tool opens it, which shows what
 a design holds without opening SolidCraft.
@@ -99,9 +117,14 @@ a design holds without opening SolidCraft.
 The history stopped because SolidCraft itself would not rebuild that feature; it is not a
 Dutchman mapping limit. The rest of the model is kept as the imported shape. The report's
 `history.features[]` entry carries `source: "solidcraft"` and a `category`. For
-`fillet-overflows-neighbouring-face` (the blend is larger than the neighbouring faces) the
+`fillet-overflows-neighboring-face` (older reports spell it `fillet-overflows-neighbouring-face`; the blend is larger than the neighboring faces) the
 `upstream` link is https://github.com/tangency-labs/solidcraft/issues/4782. Shrinking that fillet
 in the source usually avoids it.
+
+When a fillet or chamfer is wider than a face beside its edges, the row says so, gives the edge
+(and the face) SolidCraft names, and states the largest radius or distance that fits when
+SolidCraft reports one. If SolidCraft only says the blend could not be joined to the body, the row
+says the size is probably too wide; try a smaller one. `reason_raw` keeps SolidCraft's own words.
 
 ## Send the file privately
 
@@ -110,7 +133,7 @@ and the file is the quickest way to fix it. A failed file's card in the desktop 
 has the steps (in the desktop app, in **Is there a problem? Is something missing?** at the bottom
 left; **Report this file…** on a card chooses that file):
 
-1. **Join our Discord server.** Already in? Skip this step.
+1. **Join our Discord.** Already in? Skip this step.
 2. **DM Dutchy.** The button copies a message and opens Dutchy's DM. Paste the message.
    It gives Dutchman's version, the error's code, the report id, the file's size, and whether a
    STEP is at hand. It names no file, and the report id is the one in the anonymous report and
@@ -119,13 +142,13 @@ left; **Report this file…** on a card chooses that file):
    - A larger file: Dutchy replies with a private upload link, for up to 300 MB for the design,
      300 MB for its STEP, or a 1.5 GB zip, for 72 hours.
 3. **Please add a STEP export.** Strongly recommended: a STEP export of the exact same design
-   (same version, part positions and state) lets us check every part. It really helps us fix it.
+   (same version, part positions, and state) lets us check every part. It really helps us fix it.
 
 Only the Dutchman team sees it. It's never published or used in public tests, and we delete it
 on request.
 
-The secondary pills are **Anonymous report** (review before direct cloud upload) and
-**GitHub issue** (a public issue under your GitHub username).
+The secondary buttons are **Review and send report** (review before direct cloud upload) and
+**File a GitHub issue ↗** (a public issue under your GitHub username).
 
 ## When you can't share the file
 
@@ -138,10 +161,10 @@ dutchman repro part.f3d --out reproduction
 Use a fresh output folder. Dutchman runs the conversion with diagnostics, then tests
 independent archive members and model subsets where the failure stage allows it. A
 successful conversion writes a kit saying **no failure to reproduce**. On failure, the
-kit gives finding codes and kinds, anonymous ordinals and explicit narrowing limits.
+kit gives finding codes and kinds, anonymous ordinals, and explicit narrowing limits.
 
 - `reproduction/kit/anonymous.json` is safe to share: fixed categories, coarse size class
-  and counts, with no source names, paths, entity ids, geometry or parameter values.
+  and counts, with no source names, paths, entity ids, geometry, or parameter values.
 - `reproduction/kit/local-key.json` maps ordinals back to your own names. **Do not share it.**
 - `reproduction/kit/next-steps.md` tells you how to rebuild a small candidate in your CAD
   program and compare the failure stage and complete code set. The recipe is a starting
@@ -166,7 +189,7 @@ dutchman watch inbox --diagnostics-default --out-dir converted
 
 Each invocation creates one JSON Lines file named by UTC start time, Dutchman version and
 result, such as `2026-11-02_163710_dutchman-0.2.6_failed.jsonl`. The name starts with a
-`running` result and changes to `converted`, `failed` or `stopped` when the run ends.
+`running` result and changes to `converted`, `failed`, or `stopped` when the run ends.
 A crash leaves the `running` name. A counter keeps simultaneous starts unique. Names and
 contents from the design never enter the log or its filename. If renaming is unavailable,
 the log keeps its `running` name and the conversion result is unaffected. The default folder is:
@@ -205,7 +228,7 @@ only when logging is enabled. On Windows the OS version field contains `windows`
 Available memory, total memory, and heartbeat process memory and CPU time are read through
 safe system APIs on Windows and macOS, without launching memory-probe commands. Heartbeat
 resource fields are available on Linux, Windows, and macOS; a measurement that cannot be
-read is null. Linux keeps its `/proc` readers and honours cgroup memory limits when
+read is null. Linux keeps its `/proc` readers and honors cgroup memory limits when
 checking available memory.
 
 Every record is appended and flushed immediately, with a disk sync at least every five
@@ -215,10 +238,10 @@ Fusion archives include anonymous member sizes; per-member records appear when t
 reports them, including re-decodes and fixed failure categories. No progress bar total is
 inferred from these decode attempts. A stopped process leaves its complete lines usable;
 an interrupted final line may be incomplete. A supervised batch worker that times out or
-is cancelled gets an error `end` record; killing the supervising process can leave no `end`.
+is canceled gets an error `end` record; killing the supervising process can leave no `end`.
 
 The schema is [`dutchman.diagnostics/1`](json.md#dutchmandiagnostics1). It holds versions,
-machine resources, selected conversion choices, input and archive byte sizes, timings,
+machine resources, selected conversion choices, input, and archive byte sizes, timings,
 salted ids, preparation phase durations, anonymous failure categories, and check/loss codes
 with counts. Carrier check failures also count referenced curve kinds when available. It contains no file or design names, paths, geometry,
 file contents, or loss/error messages. Salts use the anonymous report's random source and
@@ -239,11 +262,11 @@ immediately and says a geometry-only retry was not needed. Neither path reads th
 container again. Drawing conversions keep their drawing graph and do not take this retry.
 
 A long `container_prepare` phase before the first `.f3z` member starts belongs to cadmpeg.
-Its `archive_scan`, `archive_classify` and `archive_session_open` phases say which step took
+Its `archive_scan`, `archive_classify`, and `archive_session_open` phases say which step took
 the time.
 During `archive_classify`, `member_classified` records identify each classified F3D member
 by the same anonymous id as member decode rows, including unreachable members. `ms` is its
-total preparation time; `nested_scan_ms`, `layers_ms` and `metadata_ms` show time spent
+total preparation time; `nested_scan_ms`, `layers_ms`, and `metadata_ms` show time spent
 expanding and scanning the nested container, classifying and merging layers, and extracting
 reference metadata. These records arrive before the first member decode starts, so a slow
 preparation can be traced to a member and stage without exposing its path. Records are
@@ -269,10 +292,10 @@ With dutchman-mcp configured locally, paste this prompt and substitute your loca
 > or SOLIDCRAFT_CLI if needed; record "none" if no SolidCraft was installed. Copy the
 > report's versions block verbatim for any issue draft, and add those outputs separately.
 > State the source program/version from metadata already reported by Dutchman; ask me once
-> if missing. If exact builds are unknown, give the program, desktop or web, and file years.
+> if missing. If exact builds are unknown, give the program, desktop, or web, and file years.
 > Start with diagnose_narrow; it resumes a stopped run and checks shipped known problems.
 > Explain any workaround first. If useful, try convert_part with the anonymous part number,
-> optionally with neighbours, and stop_at_feature to test a history prefix. Show me the
+> optionally with neighbors, and stop_at_feature to test a history prefix. Show me the
 > numbered recipe for my CAD program and help me rebuild a small file with round sizes.
 > After I save it, use same_failure on that small file with the original OUT. If it converts
 > fine or differs, explain which recorded options or profile counts to revisit. Once checked,
@@ -283,6 +306,6 @@ With dutchman-mcp configured locally, paste this prompt and substitute your loca
 > library and asking once: "How far do you want me to go? (stop here / Tier 2 / Tier 3 / all the way)";
 > then do every tier up to my answer without asking again, and stop early only if a tier fails or needs something from me (such as my GitHub login or a small design rebuilt by hand).
 
-The assistant sees categories, counts and signatures. The report ZIP itself contains the
+The assistant sees categories, counts, and signatures. The report ZIP itself contains the
 small file's geometry. A broad matching error category alone does not prove the same
 failure; the check says when that limitation applies.

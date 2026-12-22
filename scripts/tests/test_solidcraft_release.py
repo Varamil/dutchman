@@ -25,6 +25,26 @@ class Releases(unittest.TestCase):
                  {"tag_name": "v0.27.13", "prerelease": True}]
         self.assertEqual(release.newest("0.27", rows), "0.27.10")
 
+    def test_announced_prerelease_of_the_newest_minor_until_a_stable_patch(self):
+        rows = [{"tag_name": "v0.52.0", "prerelease": True},
+                {"tag_name": "v0.52.0-nightly.20261128", "prerelease": True},
+                {"tag_name": "v0.51.2"}]
+        self.assertEqual(release.newest("0.52", rows), "0.52.0")
+        rows.append({"tag_name": "v0.52.1"})
+        self.assertEqual(release.newest("0.52", rows), "0.52.1")
+
+    def test_never_a_nightly_a_draft_or_an_older_minor_prerelease(self):
+        nightly = [{"tag_name": "v0.52.1-nightly.1", "prerelease": True}, {"tag_name": "v0.51.2"}]
+        with self.assertRaises(ValueError):
+            release.newest("0.52", nightly)
+        draft = [{"tag_name": "v0.52.0", "draft": True}, {"tag_name": "v0.51.2"}]
+        with self.assertRaises(ValueError):
+            release.newest("0.52", draft)
+        # Only the newest minor may fall back: an older minor with no full release stays refused.
+        older = [{"tag_name": "v0.50.0", "prerelease": True}, {"tag_name": "v0.51.2"}]
+        with self.assertRaises(ValueError):
+            release.newest("0.50", older)
+
     def test_missing_minor_fails(self):
         with self.assertRaises(ValueError):
             release.newest("0.27", [{"tag_name": "v0.26.9"}])
@@ -66,19 +86,19 @@ shutil.copyfile(pathlib.Path(os.environ["RELEASE_FIXTURES"]) / name, args[args.i
             env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}",
                        RELEASE_FIXTURES=str(fixtures), GITHUB_TOKEN="synthetic-token")
             command = ["bash", str(script), "--fetch", "0.27", ""]
-            result = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True)
+            result = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.strip(), "0.27.9")
             marker = work / "verified-marker"
             self.assertEqual(marker.read_text(), "ok")
             marker.unlink()
             matrix = subprocess.run(["bash", str(script), "0.27.9", "0.27"],
-                                    cwd=work, env=env, capture_output=True, text=True)
+                                    cwd=work, env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(matrix.returncode, 0, matrix.stderr)
             self.assertIn("NEWEST_SOLIDCRAFT: [u64; 2] = [0, 27]", matrix.stdout)
             self.assertIn('- version: "0.27"', matrix.stdout)
             archive.write_bytes(b"wrong checksum")
-            result = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True)
+            result = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True, timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(marker.exists())
 

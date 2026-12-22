@@ -28,9 +28,9 @@ const MAX_UNKNOWNS: usize = 240;
 #[derive(Clone, Copy)]
 enum Shape {
     Line(usize, usize),
-    /// Centre point, radius unknown.
+    /// Center point, radius unknown.
     Circle(usize, usize),
-    /// Centre, start, end points.
+    /// Center, start, end points.
     Arc(usize, usize, usize),
 }
 
@@ -306,7 +306,7 @@ fn jacobian(sketch: &Sketch, constraints: &[&Value]) -> Option<Vec<Vec<f64>>> {
             rows.push(columns.iter().map(|c| c[equation]).collect());
         }
     }
-    // An arc's end points lie on its circle about the centre.
+    // An arc's end points lie on its circle about the center.
     for shape in sketch.shapes.iter().flatten() {
         if let Shape::Arc(c, a, b) = *shape {
             let residual = |v: &[f64]| {
@@ -376,7 +376,11 @@ fn free_columns(rows: &mut [Vec<f64>], n: usize) -> Vec<usize> {
 /// constraints appended after `constraints`. Empty when the sketch has no parameter-driven
 /// dimension, is fully determined, or uses a curve or constraint this analysis does not model.
 pub(crate) fn holds(points: &[Value], curves: &[Value], constraints: &[Value]) -> Vec<Value> {
-    if !constraints.iter().any(|c| c.get("param").is_some()) {
+    // `half_of` marks a dimension that gets its own parameter after mapping.
+    if !constraints
+        .iter()
+        .any(|c| c.get("param").is_some() || c.get("half_of").is_some())
+    {
         return Vec::new();
     }
     let Some(sketch) = Sketch::read(points, curves) else {
@@ -504,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unmodelled_constraint_leaves_the_sketch_alone() {
+    fn an_unmodeled_constraint_leaves_the_sketch_alone() {
         let points = vec![
             point("origin", 0.0, 0.0),
             point("p1", 1.0, 1.0),

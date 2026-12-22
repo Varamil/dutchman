@@ -81,35 +81,7 @@ impl Choices {
     }
 }
 
-/// What converting a file with some choices is expected to cost.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Estimate {
-    /// Expected peak memory, in bytes.
-    pub peak_bytes: u64,
-    /// Expected time, rounded up to whole seconds for compatibility.
-    pub seconds: u64,
-    /// Expected elapsed time before rounding; time bands apply to this value.
-    pub seconds_exact: f64,
-    /// Shared compatibility band. Phase models use their total-memory envelope;
-    /// older combined models retain their heuristic. Prefer the separate bands.
-    pub band: f64,
-    /// Relative peak-memory band (0.3 is ±30 %); unmeasured formats retain a heuristic.
-    pub memory_band: f64,
-    /// Relative time band, or None when measured timings do not support the current model.
-    pub time_band: Option<f64>,
-}
-
-impl Estimate {
-    /// Independent history fits cannot make retaining history cheaper than omitting it.
-    fn at_least(self, without_history: Self) -> Self {
-        Self {
-            peak_bytes: self.peak_bytes.max(without_history.peak_bytes),
-            seconds: self.seconds.max(without_history.seconds),
-            seconds_exact: self.seconds_exact.max(without_history.seconds_exact),
-            ..self
-        }
-    }
-}
+pub use dutchman_core::estimate::Estimate;
 
 /// A human-readable estimate shared by the CLI and desktop app.
 pub fn estimate_text(estimate: Estimate) -> String {
@@ -129,15 +101,51 @@ pub fn estimate_text_with_bands(estimate: Estimate) -> String {
     )
 }
 
+/// Describe the complete duration, or explicitly disclose an unestimated check.
+pub fn estimate_text_for_options(estimate: Estimate, check: Option<Estimate>) -> String {
+    match check {
+        None => estimate_text_with_bands(estimate),
+        Some(check) if check.seconds == 0 || check.time_band.is_none() => format!(
+            "{}, conversion {}; SolidCraft check duration cannot be estimated",
+            memory_text(estimate, true),
+            time_text(estimate, true)
+        ),
+        Some(_) => format!(
+            "{}, about {} minutes, including the SolidCraft check",
+            memory_text(estimate, true),
+            estimate.seconds.div_ceil(60).max(1)
+        ),
+    }
+}
+
+/// Format an estimate in the context of the requested verification.
+pub fn conversion_estimate_text(
+    input: &Path,
+    options: &crate::ConvertOptions,
+    estimate: Estimate,
+) -> String {
+    let check = if !options.no_verify && options.to == crate::OutputFormat::Solidcraft {
+        Some(history_check_estimate(input, options).unwrap_or(Estimate {
+            seconds: 0,
+            ..estimate
+        }))
+    } else {
+        None
+    };
+    estimate_text_for_options(estimate, check)
+}
+
 fn memory_text(estimate: Estimate, band: bool) -> String {
     if estimate.peak_bytes < 100_000_000 {
         "under 0.1 GB".to_owned()
     } else if band {
-        format!(
-            "about {:.1} GB (±{:.0} %)",
-            gb(estimate.peak_bytes),
-            estimate.memory_band * 100.0
-        )
+        let low = gb(estimate.peak_bytes) * (1.0 - estimate.memory_band).max(0.0);
+        let high = gb(estimate.peak_bytes) * (1.0 + estimate.memory_band);
+        if format!("{low:.1}") == "0.0" {
+            format!("up to {high:.1} GB")
+        } else {
+            format!("{low:.1} to {high:.1} GB")
+        }
     } else {
         format!("about {:.1} GB", gb(estimate.peak_bytes))
     }
@@ -150,7 +158,13 @@ fn time_text(estimate: Estimate, band: bool) -> String {
     }
     let minutes = estimate.seconds.div_ceil(60);
     match estimate.time_band {
-        Some(time_band) if band => format!("about {minutes} min (±{:.0} %)", time_band * 100.0),
+        Some(time_band) if band => format!(
+            "{:.0} to {:.0} min",
+            (minutes as f64 * (1.0 - time_band).max(0.0))
+                .floor()
+                .max(1.0),
+            (minutes as f64 * (1.0 + time_band)).ceil()
+        ),
         Some(_) => format!("about {minutes} min"),
         None => format!("roughly {minutes} min"),
     }
@@ -246,580 +260,16 @@ pub(crate) fn conversion_estimate(
     )
 }
 
-struct Coefficients {
-    format: Format,
-    model: CostModel,
-    band: f64,
-    memory_band: f64,
-    time_band: Option<f64>,
+fn calculate(sizes: Sizes, choices: &Choices) -> Option<Estimate> {
+    sizes.calculate(&dutchman_core::estimate::Choices {
+        history: choices.history,
+    })
 }
-
-impl Coefficients {
-    fn template(&self) -> Estimate {
-        Estimate {
-            peak_bytes: 0,
-            seconds: 0,
-            seconds_exact: 0.0,
-            band: self.band,
-            memory_band: self.memory_band,
-            time_band: self.time_band,
-        }
-    }
-}
-
-enum CostModel {
-    Stages(Stages),
-    Legacy(LegacyCost),
-}
-
-struct Stages {
-    read: StageCost,
-    convert: StageCost,
-    history: StageCost,
-    check: StageCost,
-    geometry_check: StageCost,
-}
-
-impl Stages {
-    fn split(&self, sizes: Sizes, choices: &Choices, template: Estimate) -> ReadConvertSplit {
-        let geometry = self.convert.estimate(sizes, template);
-        let convert = if choices.history {
-            self.history.estimate(sizes, template).at_least(geometry)
-        } else {
-            geometry
-        };
-        ReadConvertSplit {
-            read: self.read.estimate(sizes, template),
-            convert,
-        }
-    }
-}
-
-// Existing combined models for formats without phase measurements.
-struct LegacyCost {
-    base_bytes: u64,
-    bytes_per_byte: f64,
-    base_seconds: f64,
-    seconds_per_mib: f64,
-    history_factor: f64,
-    history_seconds_factor: f64,
-    startup: Option<StartupTime>,
-    check_share: f64,
-}
-
-/// Linear costs from archive metadata. Memory after decode and checking is additional
-/// to the preceding peak, so adding the three stages gives one consistent total.
-struct StageCost {
-    base_bytes: u64,
-    // Some checking fits plateau at the observed assembly scale; this is an
-    // empirical estimate, not a ceiling on what an unseen design can allocate.
-    work_bytes_limit: Option<u64>,
-    bytes_per_byte: f64,
-    bytes_per_member: f64,
-    base_seconds: f64,
-    seconds_per_mib: f64,
-    seconds_per_member: f64,
-}
-
-impl StageCost {
-    fn estimate(&self, sizes: Sizes, template: Estimate) -> Estimate {
-        let seconds_exact = self.base_seconds
-            + self.seconds_per_mib * sizes.bytes as f64 / (1 << 20) as f64
-            + self.seconds_per_member * sizes.members as f64;
-        let work = (self.bytes_per_byte * sizes.bytes as f64
-            + self.bytes_per_member * sizes.members as f64)
-            .ceil() as u64;
-        Estimate {
-            peak_bytes: self
-                .base_bytes
-                .saturating_add(work.min(self.work_bytes_limit.unwrap_or(u64::MAX))),
-            seconds: seconds_exact.ceil() as u64,
-            seconds_exact,
-            ..template
-        }
-    }
-}
-
-// Fixed elapsed startup is independent of content/history scaling. Windows history
-// includes the memory guard and CLI discovery. A possible CLI-probe timeout is not
-// normal startup work; only its ordinary startup cost belongs in the estimate.
-struct StartupTime {
-    windows_shape: f64,
-    windows_history: f64,
-    mac_shape: f64,
-    mac_history: f64,
-    windows_verify_shape: f64,
-    windows_verify_history: f64,
-    // FreeCAD recipe data support a much smaller content term than the old guess.
-    content_rates: Option<(f64, f64)>,
-}
-
-// Fresh Linux measurements use the shared-index main build, four requested workers,
-// six public Fusion assemblies and five smaller public/synthetic Fusion, Inventor and
-// SolidWorks parts. Read, conversion (history on/off), and checking (history on/off)
-// have independent memory/time fits. Small foreign parts calibrate floors only;
-// their previous content slopes remain heuristics for larger files. Formats without
-// phase measurements keep their existing combined model. See docs/presets.md for
-// the coefficients' scope and measured misses. All format-dependent numbers live here.
-const COEFFICIENTS: &[Coefficients] = &[
-    Coefficients {
-        format: Format::FusionArchive,
-        model: CostModel::Stages(Stages {
-            read: StageCost {
-                base_bytes: 15_000_000,
-                work_bytes_limit: None,
-                bytes_per_byte: 5.7,
-                bytes_per_member: 1_700_000.0,
-                base_seconds: 0.0,
-                seconds_per_mib: 0.1,
-                seconds_per_member: 0.061,
-            },
-            convert: StageCost {
-                base_bytes: 12_000_000,
-                work_bytes_limit: None,
-                bytes_per_byte: 15.0,
-                bytes_per_member: 0.0,
-                base_seconds: 0.0,
-                seconds_per_mib: 0.11,
-                seconds_per_member: 0.062,
-            },
-            history: StageCost {
-                base_bytes: 9_000_000,
-                work_bytes_limit: None,
-                bytes_per_byte: 26.0,
-                bytes_per_member: 0.0,
-                base_seconds: 0.0,
-                seconds_per_mib: 0.35,
-                seconds_per_member: 0.0,
-            },
-            check: StageCost {
-                base_bytes: 23_000_000,
-                work_bytes_limit: Some(1_191_000_000),
-                bytes_per_byte: 260.0,
-                bytes_per_member: 0.0,
-                base_seconds: 0.032,
-                seconds_per_mib: 0.38,
-                seconds_per_member: 0.0,
-            },
-            geometry_check: StageCost {
-                base_bytes: 25_000_000,
-                work_bytes_limit: Some(740_000_000),
-                bytes_per_byte: 230.0,
-                bytes_per_member: 0.0,
-                base_seconds: 0.03,
-                seconds_per_mib: 0.46,
-                seconds_per_member: 0.0,
-            },
-        }),
-        band: 0.45,
-        memory_band: 0.45,
-        time_band: None,
-    },
-    Coefficients {
-        format: Format::FusionMultiDocument,
-        model: CostModel::Stages(Stages {
-            read: StageCost {
-                base_bytes: 29_000_000,
-                work_bytes_limit: None,
-                bytes_per_byte: 20.0,
-                bytes_per_member: 0.0,
-                base_seconds: 0.011,
-                seconds_per_mib: 1.2,
-                seconds_per_member: 0.0,
-            },
-            convert: StageCost {
-                base_bytes: 24_000_000,
-                work_bytes_limit: None,
-                bytes_per_byte: 16.0,
-                bytes_per_member: 0.0,
-                base_seconds: 0.02,
-                seconds_per_mib: 0.32,
-                seconds_per_member: 0.0,
-            },
-            history: StageCost {
-                base_bytes: 12_000_000,
-                work_bytes_limit: None,
-                bytes_per_byte: 19.0,
-                bytes_per_member: 0.0,
-                base_seconds: 0.019,
-                seconds_per_mib: 0.38,
-                seconds_per_member: 0.0,
-            },
-            check: StageCost {
-                base_bytes: 23_000_000,
-                work_bytes_limit: None,
-                bytes_per_byte: 25.0,
-                bytes_per_member: 0.0,
-                base_seconds: 0.032,
-                seconds_per_mib: 1.8,
-                seconds_per_member: 0.0,
-            },
-            geometry_check: StageCost {
-                base_bytes: 25_000_000,
-                work_bytes_limit: Some(2_055_000_000),
-                bytes_per_byte: 230.0,
-                bytes_per_member: 0.0,
-                base_seconds: 0.03,
-                seconds_per_mib: 0.69,
-                seconds_per_member: 0.0,
-            },
-        }),
-        band: 0.30,
-        memory_band: 0.30,
-        time_band: None,
-    },
-    Coefficients {
-        format: Format::InventorPart,
-        model: CostModel::Stages(Stages {
-            read: StageCost {
-                base_bytes: 15_000_000,
-                work_bytes_limit: None,
-                bytes_per_byte: 20.0,
-                bytes_per_member: 0.0,
-                base_seconds: 0.003,
-                seconds_per_mib: 1.0,
-                seconds_per_member: 0.0,
-            },
-            convert: StageCost {
-                base_bytes: 18_000_000,
-                work_bytes_limit: None,
-                bytes_per_byte: 5.0,
-                bytes_per_member: 0.0,
-                base_seconds: 0.014,
-                seconds_per_mib: 1.0,
-                seconds_per_member: 0.0,
-            },
-            history: StageCost {
-                base_bytes: 17_000_000,
-                work_bytes_limit: None,
-                bytes_per_byte: 30.0,
-                bytes_per_member: 0.0,
-                base_seconds: 0.042,
-                seconds_per_mib: 3.0,
-                seconds_per_member: 0.0,
-            },
-            check: StageCost {
-                base_bytes: 20_000_000,
-                work_bytes_limit: None,
-                bytes_per_byte: 55.0,
-                bytes_per_member: 0.0,
-                base_seconds: 0.002,
-                seconds_per_mib: 0.0,
-                seconds_per_member: 0.0,
-            },
-            geometry_check: StageCost {
-                base_bytes: 30_000_000,
-                work_bytes_limit: None,
-                bytes_per_byte: 27.5,
-                bytes_per_member: 0.0,
-                base_seconds: 0.046,
-                seconds_per_mib: 0.0,
-                seconds_per_member: 0.0,
-            },
-        }),
-        band: 1.00,
-        memory_band: 1.00,
-        time_band: None,
-    },
-    Coefficients {
-        format: Format::InventorAssembly,
-        model: CostModel::Legacy(LegacyCost {
-            base_bytes: 100_000_000,
-            bytes_per_byte: 30.0,
-            base_seconds: 1.0,
-            seconds_per_mib: 2.0,
-            history_factor: 3.0,
-            history_seconds_factor: 3.0,
-            startup: None,
-            check_share: 1.1,
-        }),
-        band: 1.0,
-        memory_band: 1.0,
-        time_band: None,
-    },
-    Coefficients {
-        format: Format::SolidWorksPart,
-        model: CostModel::Stages(Stages {
-            read: StageCost {
-                base_bytes: 22_000_000,
-                work_bytes_limit: None,
-                bytes_per_byte: 20.0,
-                bytes_per_member: 0.0,
-                base_seconds: 0.006,
-                seconds_per_mib: 2.5,
-                seconds_per_member: 0.0,
-            },
-            convert: StageCost {
-                base_bytes: 11_000_000,
-                work_bytes_limit: None,
-                bytes_per_byte: 5.0,
-                bytes_per_member: 0.0,
-                base_seconds: 0.016,
-                seconds_per_mib: 2.5,
-                seconds_per_member: 0.0,
-            },
-            history: StageCost {
-                base_bytes: 20_000_000,
-                work_bytes_limit: None,
-                bytes_per_byte: 22.5,
-                bytes_per_member: 0.0,
-                base_seconds: 0.017,
-                seconds_per_mib: 6.0,
-                seconds_per_member: 0.0,
-            },
-            check: StageCost {
-                base_bytes: 26_000_000,
-                work_bytes_limit: None,
-                bytes_per_byte: 46.75,
-                bytes_per_member: 0.0,
-                base_seconds: 0.023,
-                seconds_per_mib: 0.0,
-                seconds_per_member: 0.0,
-            },
-            geometry_check: StageCost {
-                base_bytes: 20_000_000,
-                work_bytes_limit: None,
-                bytes_per_byte: 27.5,
-                bytes_per_member: 0.0,
-                base_seconds: 0.025,
-                seconds_per_mib: 0.0,
-                seconds_per_member: 0.0,
-            },
-        }),
-        band: 1.00,
-        memory_band: 1.00,
-        time_band: None,
-    },
-    Coefficients {
-        format: Format::SolidWorksAssembly,
-        model: CostModel::Legacy(LegacyCost {
-            base_bytes: 100_000_000,
-            bytes_per_byte: 30.0,
-            base_seconds: 1.0,
-            seconds_per_mib: 5.0,
-            history_factor: 3.0,
-            history_seconds_factor: 3.0,
-            startup: None,
-            check_share: 1.1,
-        }),
-        band: 1.0,
-        memory_band: 1.0,
-        time_band: None,
-    },
-    Coefficients {
-        format: Format::FreeCadDocument,
-        model: CostModel::Legacy(LegacyCost {
-            base_bytes: 29_000_000,
-            bytes_per_byte: 150.0,
-            base_seconds: 1.0,
-            seconds_per_mib: 2.0,
-            history_factor: 1.04,
-            history_seconds_factor: 3.0,
-            startup: Some(StartupTime {
-                windows_shape: 0.183,
-                windows_history: 1.600,
-                mac_shape: 0.025,
-                mac_history: 0.050,
-                windows_verify_shape: 0.350,
-                windows_verify_history: 1.900,
-                content_rates: Some((0.2, 0.01)),
-            }),
-            check_share: 1.1,
-        }),
-        band: 1.0,
-        memory_band: 0.5,
-        time_band: None,
-    },
-    Coefficients {
-        format: Format::CatiaPart,
-        model: CostModel::Legacy(LegacyCost {
-            base_bytes: 100_000_000,
-            bytes_per_byte: 30.0,
-            base_seconds: 1.0,
-            seconds_per_mib: 2.0,
-            history_factor: 3.0,
-            history_seconds_factor: 3.0,
-            startup: None,
-            check_share: 1.1,
-        }),
-        band: 1.0,
-        memory_band: 1.0,
-        time_band: None,
-    },
-    Coefficients {
-        format: Format::CreoPart,
-        model: CostModel::Legacy(LegacyCost {
-            base_bytes: 100_000_000,
-            bytes_per_byte: 30.0,
-            base_seconds: 1.0,
-            seconds_per_mib: 2.0,
-            history_factor: 3.0,
-            history_seconds_factor: 3.0,
-            startup: None,
-            check_share: 1.1,
-        }),
-        band: 1.0,
-        memory_band: 1.0,
-        time_band: None,
-    },
-    Coefficients {
-        format: Format::NxPart,
-        model: CostModel::Legacy(LegacyCost {
-            base_bytes: 100_000_000,
-            bytes_per_byte: 30.0,
-            base_seconds: 1.0,
-            seconds_per_mib: 2.0,
-            history_factor: 3.0,
-            history_seconds_factor: 3.0,
-            startup: None,
-            check_share: 1.1,
-        }),
-        band: 1.0,
-        memory_band: 1.0,
-        time_band: None,
-    },
-    Coefficients {
-        format: Format::CreoView,
-        model: CostModel::Legacy(LegacyCost {
-            base_bytes: 100_000_000,
-            bytes_per_byte: 30.0,
-            base_seconds: 1.0,
-            seconds_per_mib: 2.0,
-            history_factor: 3.0,
-            history_seconds_factor: 3.0,
-            startup: None,
-            check_share: 1.1,
-        }),
-        band: 1.0,
-        memory_band: 1.0,
-        time_band: None,
-    },
-    // eDrawings: Windows measurements of 17 parts/assemblies (57 KB to 5.7 MB, default
-    // choices, two runs each). Conversion peaked at 1100-2900 bytes per input byte
-    // (mean 1700); the checking child added 0.23-0.52 of that (mean 0.33), so the
-    // total averages ~2200 bytes per input byte. Time was 21-64 s per MiB (mean 38),
-    // checking included. These are averages: cost follows the display-mesh triangle
-    // count, not the file size, so single files miss by up to ~1.6x either way.
-    // eDrawings stores no feature history, so the history factors are 1.0.
-    Coefficients {
-        format: Format::EdrawingsPart,
-        model: CostModel::Legacy(LegacyCost {
-            base_bytes: 100_000_000,
-            bytes_per_byte: 1_650.0,
-            base_seconds: 1.0,
-            seconds_per_mib: 38.0,
-            history_factor: 1.0,
-            history_seconds_factor: 1.0,
-            startup: None,
-            check_share: 0.33,
-        }),
-        band: 1.0,
-        memory_band: 1.0,
-        time_band: None,
-    },
-    // Same measurements as EdrawingsPart above.
-    Coefficients {
-        format: Format::EdrawingsAssembly,
-        model: CostModel::Legacy(LegacyCost {
-            base_bytes: 100_000_000,
-            bytes_per_byte: 1_650.0,
-            base_seconds: 1.0,
-            seconds_per_mib: 38.0,
-            history_factor: 1.0,
-            history_seconds_factor: 1.0,
-            startup: None,
-            check_share: 0.33,
-        }),
-        band: 1.0,
-        memory_band: 1.0,
-        time_band: None,
-    },
-    Coefficients {
-        format: Format::Rhino,
-        model: CostModel::Legacy(LegacyCost {
-            base_bytes: 100_000_000,
-            bytes_per_byte: 30.0,
-            base_seconds: 1.0,
-            seconds_per_mib: 2.0,
-            history_factor: 3.0,
-            history_seconds_factor: 3.0,
-            startup: None,
-            check_share: 1.1,
-        }),
-        band: 1.0,
-        memory_band: 1.0,
-        time_band: None,
-    },
-    Coefficients {
-        format: Format::Acis,
-        model: CostModel::Legacy(LegacyCost {
-            base_bytes: 100_000_000,
-            bytes_per_byte: 30.0,
-            base_seconds: 1.0,
-            seconds_per_mib: 2.0,
-            history_factor: 3.0,
-            history_seconds_factor: 3.0,
-            startup: None,
-            check_share: 1.1,
-        }),
-        band: 1.0,
-        memory_band: 1.0,
-        time_band: None,
-    },
-    Coefficients {
-        format: Format::Step,
-        model: CostModel::Legacy(LegacyCost {
-            base_bytes: 100_000_000,
-            bytes_per_byte: 20.0,
-            base_seconds: 1.0,
-            seconds_per_mib: 1.0,
-            history_factor: 2.0,
-            history_seconds_factor: 2.0,
-            startup: None,
-            check_share: 1.1,
-        }),
-        band: 1.0,
-        memory_band: 1.0,
-        time_band: None,
-    },
-    Coefficients {
-        format: Format::Iges,
-        model: CostModel::Legacy(LegacyCost {
-            base_bytes: 100_000_000,
-            bytes_per_byte: 20.0,
-            base_seconds: 1.0,
-            seconds_per_mib: 1.0,
-            history_factor: 2.0,
-            history_seconds_factor: 2.0,
-            startup: None,
-            check_share: 1.1,
-        }),
-        band: 1.0,
-        memory_band: 1.0,
-        time_band: None,
-    },
-    Coefficients {
-        format: Format::UnclassifiedPart,
-        model: CostModel::Legacy(LegacyCost {
-            base_bytes: 100_000_000,
-            bytes_per_byte: 30.0,
-            base_seconds: 1.0,
-            seconds_per_mib: 2.0,
-            history_factor: 3.0,
-            history_seconds_factor: 3.0,
-            startup: None,
-            check_share: 1.1,
-        }),
-        band: 1.0,
-        memory_band: 1.0,
-        time_band: None,
-    },
-];
 
 /// Estimate without native decoding, using automatic part workers. Nested Fusion ZIP
 /// containers are inflated only to read their bounded directories.
 pub fn estimate(input: &Path, choices: &Choices) -> Option<Estimate> {
-    read_sizes(input)?.calculate(choices)
+    calculate(read_sizes(input)?, choices)
 }
 
 /// Estimate with the existing worker-selection API. Phase timings are calibrated at
@@ -844,7 +294,7 @@ pub fn estimate_from_sizes(
     choices: &Choices,
     options: &crate::ConvertOptions,
 ) -> Option<Estimate> {
-    let mut result = sizes.calculate(choices)?;
+    let mut result = calculate(sizes, choices)?;
     if !options.no_verify && options.to == crate::OutputFormat::Solidcraft {
         result = combine_held_stages(result, check_cost(sizes, choices, result));
     }
@@ -856,64 +306,16 @@ pub fn estimate_from_sizes(
     Some(result)
 }
 
-// Replay runs in another process while conversion still holds its copies. Keep
-// the overlap policy here so every total, including the desktop row, agrees.
-fn combine_held_stages(conversion: Estimate, check: Estimate) -> Estimate {
-    let seconds_exact = conversion.seconds_exact + check.seconds_exact;
-    Estimate {
-        peak_bytes: conversion.peak_bytes.saturating_add(check.peak_bytes),
-        seconds: seconds_exact.ceil() as u64,
-        seconds_exact,
-        time_band: None,
-        ..conversion
-    }
-}
+use dutchman_core::estimate::combine_held_stages;
 
 fn check_cost(sizes: Sizes, choices: &Choices, conversion: Estimate) -> Estimate {
-    let Some(coefficients) = COEFFICIENTS.iter().find(|c| c.format == sizes.format) else {
-        return Estimate {
-            peak_bytes: 0,
-            seconds: 0,
-            seconds_exact: 0.0,
-            ..conversion
-        };
-    };
-    match &coefficients.model {
-        CostModel::Stages(stages) => {
-            let geometry = stages
-                .geometry_check
-                .estimate(sizes, coefficients.template());
-            if choices.history {
-                stages
-                    .check
-                    .estimate(sizes, coefficients.template())
-                    .at_least(geometry)
-            } else {
-                geometry
-            }
-        }
-        CostModel::Legacy(legacy) => {
-            let seconds_exact = if cfg!(target_os = "windows") {
-                legacy.startup.as_ref().map_or(0.0, |startup| {
-                    let shape = startup.windows_verify_shape - startup.windows_shape;
-                    if choices.history {
-                        (startup.windows_verify_history - startup.windows_history).max(shape)
-                    } else {
-                        shape
-                    }
-                })
-            } else {
-                0.0
-            };
-            Estimate {
-                peak_bytes: (conversion.peak_bytes as f64 * legacy.check_share).ceil() as u64,
-                seconds: seconds_exact.ceil() as u64,
-                seconds_exact,
-                time_band: None,
-                ..conversion
-            }
-        }
-    }
+    dutchman_core::estimate::check_cost(
+        sizes,
+        &dutchman_core::estimate::Choices {
+            history: choices.history,
+        },
+        conversion,
+    )
 }
 
 /// The same extra checking cost used by the desktop, CLI estimates and runtime guard.
@@ -935,12 +337,7 @@ pub(crate) fn history_check_estimate(
 }
 
 /// File metadata and bounded archive sizes, read once before interactive estimates.
-#[derive(Clone, Copy, Debug)]
-pub struct Sizes {
-    format: Format,
-    bytes: u64,
-    members: u64,
-}
+pub use dutchman_core::estimate::Sizes;
 
 /// Reads sizes without decoding a design. Call off the UI thread.
 pub fn read_sizes(input: &Path) -> Option<Sizes> {
@@ -970,95 +367,26 @@ pub fn read_sizes(input: &Path) -> Option<Sizes> {
     })
 }
 
-impl Sizes {
-    fn calculate(self, choices: &Choices) -> Option<Estimate> {
-        let coefficients = COEFFICIENTS.iter().find(|c| c.format == self.format)?;
-        Some(match &coefficients.model {
-            CostModel::Stages(stages) => {
-                let split = stages.split(self, choices, coefficients.template());
-                combine_held_stages(split.read, split.convert)
-            }
-            CostModel::Legacy(legacy) => legacy.estimate(self, choices, coefficients.template()),
-        })
-    }
-}
+/// Refuse directory counts before the ZIP library allocates its member table.
+pub(crate) const MAX_ARCHIVE_MEMBERS: usize = 10_000;
 
-impl LegacyCost {
-    fn estimate(&self, sizes: Sizes, choices: &Choices, template: Estimate) -> Estimate {
-        let factor = if choices.history {
-            self.history_factor
-        } else {
-            1.0
-        };
-        let seconds_factor = if choices.history {
-            self.history_seconds_factor
-        } else {
-            1.0
-        };
-        let time_rate = self
-            .startup
-            .as_ref()
-            .filter(|_| cfg!(target_os = "windows"))
-            .and_then(|s| s.content_rates)
-            .map_or(self.seconds_per_mib * seconds_factor, |(shape, history)| {
-                if choices.history {
-                    history
-                } else {
-                    shape
-                }
-            });
-        let fixed = self
-            .startup
-            .as_ref()
-            .map_or(self.base_seconds * seconds_factor, |startup| {
-                if cfg!(target_os = "windows") {
-                    if choices.history {
-                        startup.windows_history
-                    } else {
-                        startup.windows_shape
-                    }
-                } else if cfg!(target_os = "macos") {
-                    if choices.history {
-                        startup.mac_history
-                    } else {
-                        startup.mac_shape
-                    }
-                } else {
-                    self.base_seconds * seconds_factor
-                }
-            });
-        let seconds_exact = fixed + time_rate * sizes.bytes as f64 / (1 << 20) as f64;
-        let estimate = Estimate {
-            peak_bytes: (self.base_bytes as f64 + self.bytes_per_byte * sizes.bytes as f64 * factor)
-                .ceil() as u64,
-            seconds: seconds_exact.ceil() as u64,
-            seconds_exact,
-            ..template
-        };
-        if choices.history {
-            // Also cover combined models, including platform-specific startup/content
-            // rates whose history and geometry fits may cross at larger sizes.
-            estimate.at_least(self.estimate(
-                sizes,
-                &Choices {
-                    history: false,
-                    ..*choices
-                },
-                template,
-            ))
-        } else {
-            estimate
-        }
-    }
+pub(crate) fn checked_archive<R: std::io::Read + std::io::Seek>(
+    file: R,
+    max_members: usize,
+) -> zip::result::ZipResult<zip::ZipArchive<R>> {
+    dutchman_serve::upload::bounded_archive(file, max_members)
+        .map(|(archive, _)| archive)
+        .map_err(|_| {
+            std::io::Error::other(
+                "The ZIP directory exceeds the size or member limit, or could not be read. Choose a smaller archive or export it again.",
+            )
+            .into()
+        })
 }
 
 /// Open a zip only after bounding its directory and entry count.
-pub(crate) fn bounded_archive<R: std::io::Read + std::io::Seek>(
-    file: R,
-) -> Option<zip::ZipArchive<R>> {
-    dutchman_serve::upload::bounded_archive(file, 10_000)
-        .ok()
-        .map(|(archive, _)| archive)
+pub fn bounded_archive<R: std::io::Read + std::io::Seek>(file: R) -> Option<zip::ZipArchive<R>> {
+    checked_archive(file, MAX_ARCHIVE_MEMBERS).ok()
 }
 
 fn archive_size(input: &Path, fusion: bool) -> Option<(u64, u64, usize)> {
@@ -1149,6 +477,18 @@ pub struct DesktopEstimate {
 /// stage contributes its displayed upper bound and keeps the total an upper bound.
 /// Raw estimates and JSON retain fractional seconds and their usual rounding.
 pub fn desktop_estimate_text(parts: DesktopEstimate) -> String {
+    if let Some(check) = parts.check {
+        let estimate = if check.seconds == 0 || check.time_band.is_none() {
+            Estimate {
+                peak_bytes: parts.total.peak_bytes,
+                memory_band: parts.total.memory_band,
+                ..parts.conversion
+            }
+        } else {
+            parts.total
+        };
+        return estimate_text_for_options(estimate, parts.check);
+    }
     let stages = match parts.split {
         Some(split) => [Some(split.read), Some(split.convert), parts.check],
         None => [Some(parts.conversion), None, parts.check],
@@ -1177,19 +517,14 @@ pub fn desktop_estimate_text(parts: DesktopEstimate) -> String {
     format!("{}, {time}", memory_text(parts.total, false))
 }
 
-/// Read peak and additional conversion cost beyond that peak.
-#[derive(Clone, Copy, Debug)]
-pub struct ReadConvertSplit {
-    pub read: Estimate,
-    pub convert: Estimate,
-}
-
+pub use dutchman_core::estimate::ReadConvertSplit;
 fn read_convert_split(sizes: Sizes, choices: &Choices) -> Option<ReadConvertSplit> {
-    let coefficients = COEFFICIENTS.iter().find(|c| c.format == sizes.format)?;
-    match &coefficients.model {
-        CostModel::Stages(stages) => Some(stages.split(sizes, choices, coefficients.template())),
-        CostModel::Legacy(_) => None,
-    }
+    dutchman_core::estimate::read_convert_split(
+        sizes,
+        &dutchman_core::estimate::Choices {
+            history: choices.history,
+        },
+    )
 }
 
 /// Desktop estimate, including checking when a CLI was found.
@@ -1279,8 +614,8 @@ mod tests {
                         ..history
                     };
                     assert_at_least(
-                        sizes.calculate(&history).unwrap(),
-                        sizes.calculate(&geometry).unwrap(),
+                        calculate(sizes, &history).unwrap(),
+                        calculate(sizes, &geometry).unwrap(),
                         &context,
                     );
                     if let (Some(history), Some(geometry)) = (
@@ -1465,52 +800,6 @@ mod tests {
         let fast = Choices::of(Preset::Fast);
         assert!(!fast.history && !fast.sketches && !fast.joints);
         assert!(Choices::of(Preset::Full).history);
-    }
-
-    #[test]
-    fn coefficient_table_covers_each_format_once() {
-        assert_eq!(COEFFICIENTS.len(), Format::ALL.len());
-        for format in Format::ALL {
-            let entries: Vec<_> = COEFFICIENTS.iter().filter(|c| c.format == format).collect();
-            assert_eq!(entries.len(), 1, "{format:?}");
-            let c = entries[0];
-            match &c.model {
-                CostModel::Stages(stages) => {
-                    for cost in [
-                        &stages.read,
-                        &stages.convert,
-                        &stages.history,
-                        &stages.check,
-                        &stages.geometry_check,
-                    ] {
-                        assert!(cost.bytes_per_byte.is_finite() && cost.bytes_per_byte >= 0.0);
-                        assert!(cost.bytes_per_member.is_finite() && cost.bytes_per_member >= 0.0);
-                        assert!(cost.base_seconds.is_finite() && cost.base_seconds >= 0.0);
-                        assert!(cost.seconds_per_mib.is_finite() && cost.seconds_per_mib >= 0.0);
-                        assert!(
-                            cost.seconds_per_member.is_finite() && cost.seconds_per_member >= 0.0
-                        );
-                    }
-                }
-                CostModel::Legacy(legacy) => {
-                    assert!(legacy.base_bytes > 0);
-                    assert!(legacy.bytes_per_byte.is_finite() && legacy.bytes_per_byte > 0.0);
-                    assert!(legacy.base_seconds.is_finite() && legacy.base_seconds > 0.0);
-                    assert!(legacy.seconds_per_mib.is_finite() && legacy.seconds_per_mib > 0.0);
-                    assert!(legacy.check_share.is_finite() && legacy.check_share >= 0.0);
-                    assert!(legacy.history_factor.is_finite() && legacy.history_factor > 0.0);
-                    assert!(
-                        legacy.history_seconds_factor.is_finite()
-                            && legacy.history_seconds_factor > 0.0
-                    );
-                }
-            }
-            assert!(c.band.is_finite() && c.band > 0.0 && c.band <= 1.0);
-            assert!(c.memory_band.is_finite() && c.memory_band > 0.0 && c.memory_band <= c.band);
-            if let Some(time_band) = c.time_band {
-                assert!(time_band.is_finite() && time_band > 0.0 && time_band <= c.band);
-            }
-        }
     }
 
     #[test]
@@ -1876,7 +1165,18 @@ mod tests {
         };
         assert_eq!(
             estimate_text_with_bands(measured),
-            "about 2.5 GB (±25 %), about 3 min (±20 %)"
+            "1.9 to 3.1 GB, 2 to 4 min"
+        );
+        assert_eq!(
+            memory_text(
+                Estimate {
+                    peak_bytes: 900_000_000,
+                    memory_band: 0.99,
+                    ..measured
+                },
+                true
+            ),
+            "up to 1.8 GB"
         );
         let rough = Estimate {
             time_band: None,
@@ -1885,7 +1185,7 @@ mod tests {
         assert_eq!(estimate_text(rough), "about 2.5 GB, roughly 3 min");
         assert_eq!(
             estimate_text_with_bands(rough),
-            "about 2.5 GB (±25 %), roughly 3 min"
+            "1.9 to 3.1 GB, roughly 3 min"
         );
         let small = Estimate {
             peak_bytes: 1,
@@ -1985,7 +1285,13 @@ mod cached_estimate_tests {
                 check,
                 total,
             };
-            assert_eq!(desktop_estimate_text(parts), expected);
+            if check.is_some() {
+                let text = desktop_estimate_text(parts);
+                assert!(text.contains("SolidCraft check duration cannot be estimated"));
+                assert!(text.contains(&format!("conversion {}", time_text(conversion, true))));
+            } else {
+                assert_eq!(desktop_estimate_text(parts), expected);
+            }
             // Presentation must leave the raw memory and fractional timing intact.
             assert_eq!(parts.total, total);
             if check.is_none() {
@@ -2075,5 +1381,61 @@ mod cached_estimate_tests {
             ..options.clone()
         };
         assert_eq!(desktop_estimate(sizes, &off, true), Some(unchecked));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+pub(crate) fn huge_directory_count() -> Vec<u8> {
+    // Synthetic EOCD: no member payload, only an excessive declared count.
+    let mut bytes = vec![0; 22];
+    bytes[..4].copy_from_slice(b"PK\x05\x06");
+    bytes[8..10].copy_from_slice(&60_000u16.to_le_bytes());
+    bytes[10..12].copy_from_slice(&60_000u16.to_le_bytes());
+    bytes
+}
+
+#[cfg(test)]
+#[test]
+fn refuses_huge_directory_count_before_opening_zip() {
+    assert!(checked_archive(
+        std::io::Cursor::new(huge_directory_count()),
+        MAX_ARCHIVE_MEMBERS,
+    )
+    .is_err());
+}
+
+#[cfg(test)]
+mod check_duration_text_tests {
+    use super::*;
+    #[test]
+    fn checking_is_included_or_explicitly_unknown() {
+        let estimate = calculate(
+            Sizes {
+                format: Format::Step,
+                bytes: 1024,
+                members: 0,
+            },
+            &Choices::of(Preset::Fast),
+        )
+        .unwrap();
+        assert!(!estimate_text_for_options(estimate, None).contains("SolidCraft"));
+        assert!(estimate_text_for_options(
+            estimate,
+            Some(Estimate {
+                seconds: 0,
+                ..estimate
+            })
+        )
+        .contains("cannot be estimated"));
+        assert!(estimate_text_for_options(
+            estimate,
+            Some(Estimate {
+                seconds: 60,
+                time_band: Some(0.2),
+                ..estimate
+            })
+        )
+        .contains("including the SolidCraft check"));
     }
 }

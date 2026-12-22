@@ -5,21 +5,24 @@
 //! the pick can name is rebuilt in SolidCraft and measured against the source; the one
 //! candidate that matches is kept, and a tie or no match keeps the refusal.
 
-use std::time::{Duration, Instant};
+use crate::work::Budget;
+use std::time::Duration;
 
 use super::{describe, map_feature, profile, stored_body_centers, Context, History, Mapped};
 use dutchman_core::{Inferred, InferredAgainst, InferredSelection, Report, Severity};
 use serde_json::{json, Value};
 
 /// What measuring one candidate's replay against the source found.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Fit {
     /// It matches within the check's tolerances.
     Matches(Measure),
     /// It replays, and does not match.
-    Differs,
+    Differs(String),
     /// It could not be measured (no SolidCraft, a timeout, nothing stored to compare with).
     Unknown,
+    /// A deterministic proof-work limit was reached.
+    Exhausted(String),
 }
 
 /// How a matching candidate was measured.
@@ -31,11 +34,16 @@ pub(crate) struct Measure {
 }
 
 /// The measurement the writer supplies: the existing body comparison (body count, box,
-/// volume and area against the source's final shape, or the centres of the bodies the source
+/// volume and area against the source's final shape, or the centers of the bodies the source
 /// stores after the feature). `final_state` means no later active feature builds geometry, so
 /// the final source is also this feature's state; `compare` also loads the source's solid
 /// beside the replay, when it has one body, for the distance between their surfaces.
 pub(crate) trait Host {
+    /// Complete final-body measurements and a surface comparison for every body.
+    fn extent_fit(&mut self, _prefix: &History, _budget: Duration) -> Fit {
+        Fit::Unknown
+    }
+
     fn fit(
         &mut self,
         prefix: &History,
@@ -44,7 +52,7 @@ pub(crate) trait Host {
         compare: bool,
     ) -> Fit;
 
-    /// Measure with one remaining budget shared by every evaluator call for this candidate.
+    /// Measure with a counted evaluator-call budget for this candidate.
     fn fit_bounded(
         &mut self,
         prefix: &History,
@@ -55,7 +63,7 @@ pub(crate) trait Host {
         self.fit(prefix, stored, final_state, true)
     }
 
-    /// Count SolidCraft's regions within the feature's remaining discovery budget.
+    /// Count SolidCraft's regions in one discovery proof step.
     /// Centroids alone cannot prove selections for these regions.
     fn regions(&mut self, _prefix: &History, _sketch: u64, _budget: Duration) -> Option<usize> {
         None
@@ -87,9 +95,10 @@ const UNCONFIRMED: &str =
 /// up to the feature; the pull request that set this gives the measurements.
 pub(crate) const MAX_CANDIDATES: usize = 24;
 
-/// The time discovering, mapping and measuring candidates of one feature may take,
-/// beyond which the feature keeps its refusal.
+/// Per-call transport timeout, not a candidate-selection allowance. Searches are
+/// bounded by EXTENT_PLANES and MAX_CANDIDATES, regardless of elapsed time.
 pub(crate) const MEASURE_BUDGET: Duration = Duration::from_secs(120);
+pub(super) const EXTENT_PLANES: usize = 8;
 
 /// None means the ordinary mapping applies. Every trial has its own mapping state and
 /// report, so a refused candidate cannot leave names, parameters, or helper sketches behind.
@@ -102,12 +111,38 @@ pub(super) fn map(
     final_state: bool,
     check: &mut Check<'_>,
 ) -> Option<Result<Mapped, String>> {
+    if final_state {
+        if let Some(found) = circular_start(feature, ctx, report, history, params, check) {
+            return Some(found);
+        }
+    }
     let spatial = ctx.target_version >= crate::SolidCraftVersion::V0_44_0
         && super::operation_kind(feature) == Some("extrude")
         && super::operation(feature)
             .pointer("/profile/kind")
             .and_then(Value::as_str)
             == Some("spatial_sketch_profiles");
+    // A join that leaves the source with as many bodies as before merged nothing into its
+    // output: the extrude targets exactly that body, as the source's body list shows. Without
+    // the target, SolidCraft joins every body the profile touches.
+    if !final_state && !spatial {
+        if let Some(targets) = unchanged_join_targets(feature, ctx, history) {
+            if let Some(trial) =
+                Trial::map(feature, Some(&targets), ctx, history, params, &mut None)
+            {
+                *ctx = trial.ctx;
+                history.features = trial.preceding;
+                report.append(trial.notes);
+                report.push_coded(
+                    Severity::Info,
+                    describe(feature),
+                    "history/body-scope-confirmed",
+                    "The source's body list confirmed the extrude's target body: the join merged no other body into it",
+                );
+                return Some(Ok(Mapped::Feature(trial.mapped)));
+            }
+        }
+    }
     let scope = body_scope(feature, ctx).filter(|_| final_state);
     let first = if spatial {
         vec![feature.clone()]
@@ -128,9 +163,17 @@ pub(super) fn map(
     } else {
         first
     };
-    let stored = stored_body_centers(feature);
+    let mut stored = stored_body_centers(feature);
+    if inferred_profile && !final_state {
+        if let Some(centers) = stored.as_mut() {
+            // Candidate admission precedes checkpoint insertion: load the stored
+            // topology's measures here too, before the first fit can accept it.
+            super::stored_body_faces(feature, ctx, centers);
+        }
+    }
     let mut mapping_failure = None;
     let mut tried = 0usize;
+    let mut difference = None;
     // Only final-source comparison can establish every participant in a scope.
     let trials: Vec<_> = scope
         .iter()
@@ -158,9 +201,14 @@ pub(super) fn map(
             continue;
         };
         tried += 1;
-        let Fit::Matches(measure) = check.fit(&trial.prefix, stored.as_deref(), final_state, false)
-        else {
-            continue;
+        let measure = match check.fit(&trial.prefix, stored.as_deref(), final_state, false) {
+            Fit::Matches(measure) => measure,
+            Fit::Differs(why) => {
+                difference = Some(why);
+                continue;
+            }
+            Fit::Exhausted(why) => return Some(Err(why)),
+            Fit::Unknown => continue,
         };
         if spatial {
             if targets.is_some() {
@@ -213,11 +261,108 @@ pub(super) fn map(
             return Some(found);
         }
     }
+    if let Some(why) = difference.filter(|why| {
+        inferred_profile && !final_state && (why.contains("volume") || why.contains("face count"))
+    }) {
+        let reason = format!("{unconfirmed}: {why}");
+        report.push_coded(
+            Severity::Degraded,
+            describe(feature),
+            "history/profile-region-inferred",
+            &reason,
+        );
+        return Some(Err(reason));
+    }
     Some(Err(if tried > 0 {
         unconfirmed.to_owned()
     } else {
         mapping_failure.unwrap_or_else(|| unconfirmed.to_owned())
     }))
+}
+
+fn circular_start(
+    feature: &Value,
+    ctx: &mut Context,
+    report: &mut Report,
+    history: &mut History,
+    params: &[Value],
+    check: &mut Check<'_>,
+) -> Option<Result<Mapped, String>> {
+    let candidates = super::faces::circular_start_candidates(feature, ctx)?;
+    let mut trials = Vec::new();
+    let chosen = choose_extent_candidate(candidates.len(), MEASURE_BUDGET, |index, remaining| {
+        let candidate = candidates.get(index)?;
+        let mut failure = None;
+        let trial = Trial::map(candidate, None, ctx, history, params, &mut failure);
+        let fit = trial.as_ref().map(|trial| {
+            if remaining.is_zero() {
+                Fit::Unknown
+            } else {
+                check.extent_fit(&trial.prefix, remaining)
+            }
+        });
+        trials.push(trial);
+        fit
+    })?;
+    let index = match chosen {
+        Ok(index) => index,
+        Err(why) => return Some(Err(why)),
+    };
+    let trial = trials.get_mut(index)?.take()?;
+    *ctx = trial.ctx;
+    history.features = trial.preceding;
+    report.append(trial.notes);
+    if index != 0 {
+        ctx.measured = Some("starting face");
+        report.push_coded(
+            Severity::Degraded,
+            describe(feature),
+            "history/extent-face-inferred",
+            format!("The decoded starting face disagrees with the source checkpoint; Dutchman inferred a unique planar starting face from {} candidates by comparing every replayed body and its surfaces with the source", candidates.len()),
+        );
+    }
+    Some(Ok(Mapped::Feature(trial.mapped)))
+}
+
+fn choose_extent_candidate(
+    count: usize,
+    budget: Duration,
+    mut measure: impl FnMut(usize, Duration) -> Option<Fit>,
+) -> Option<Result<usize, String>> {
+    let work = Budget::new(EXTENT_PLANES, "circular starting face inference");
+    let mut winner = None;
+    let mut matches = 0usize;
+    for index in 0..count {
+        if let Err(why) = work.charge() {
+            return Some(Err(why));
+        }
+        let remaining = budget;
+        let fit = match measure(index, remaining) {
+            None if index == 0 => return None,
+            None => return Some(Err("its circular starting face could not be inferred: a candidate input plane could not be mapped".to_owned())),
+            Some(Fit::Matches(measure)) if !measure.deviation.is_some_and(|d| d.max.is_finite() && d.size.is_finite() && d.faces.is_some_and(|(a,b)| a > 0 && b > 0) && d.within()) => Fit::Unknown,
+            Some(fit) => fit,
+        };
+        match fit {
+            Fit::Exhausted(why) => return Some(Err(why)),
+            Fit::Unknown if index == 0 => return None,
+            Fit::Unknown => return Some(Err("its circular starting face could not be inferred: a candidate input plane could not be measured, so no match is shown to be unique".to_owned())),
+            Fit::Matches(_) if index == 0 => return Some(Ok(0)),
+            Fit::Matches(_) => { matches += 1; winner = Some(index); }
+            Fit::Differs(_) if index == 0 && count > EXTENT_PLANES => {
+                return Some(Err("inferring a circular starting face from more than eight input planes is not supported yet".to_owned()));
+            }
+            Fit::Differs(_) => {}
+        }
+    }
+    if matches != 1 {
+        return Some(Err(if matches == 0 {
+            "its circular starting face could not be inferred: no candidate input plane matches the source checkpoint"
+        } else {
+            "its circular starting face could not be inferred: several candidate input planes match the source checkpoint"
+        }.to_owned()));
+    }
+    Some(Ok(winner?))
 }
 
 /// One candidate mapped on a copy of the mapping state, with the history it would end.
@@ -251,6 +396,19 @@ impl<'a> Trial<'a> {
         };
         if let (Some(targets), Some(fields)) = (targets, mapped.as_object_mut()) {
             fields.insert("targets".to_owned(), json!(targets));
+            // A split extrude must apply both sweeps to the same confirmed scope.
+            for extra in &mut trial.extra {
+                if extra.get("type").and_then(Value::as_str) == Some("extrude")
+                    && matches!(
+                        extra.get("operation").and_then(Value::as_str),
+                        Some("join" | "cut")
+                    )
+                {
+                    if let Some(fields) = extra.as_object_mut() {
+                        fields.insert("targets".to_owned(), json!(targets));
+                    }
+                }
+            }
         }
         let name = trial.unique_name(&mapped, preceding.iter());
         if let Some(fields) = mapped.as_object_mut() {
@@ -325,14 +483,14 @@ fn measured(
     check: &mut Check<'_>,
 ) -> Option<Result<Mapped, String>> {
     let stored = stored_body_centers(feature);
-    // Stored body centres cannot prove an unrecorded region's shape. New measured
+    // Stored body centers cannot prove an unrecorded region's shape. New measured
     // selections require the source's final solid; the earlier two readings stay unchanged.
     if !final_state {
         return None;
     }
-    let started = Instant::now();
-    let features = match discover(started, MEASURE_BUDGET, |_| {
-        regions(feature, ctx, history, params, check, started)
+    let discovery = Budget::new(1, "profile region discovery");
+    let features = match discover(&discovery, MEASURE_BUDGET, |_| {
+        regions(feature, ctx, history, params, check)
     })? {
         Ok(features) => features,
         Err(why) => return Some(Err(why)),
@@ -341,40 +499,49 @@ fn measured(
     let mut found: Vec<(Trial, Measure)> = Vec::new();
     let mut measured = 0usize;
     let mut unknown = false;
+    // The refusal of the candidate that passed the most checks, and how far it got.
+    let mut difference: Option<(u8, String)> = None;
+    let mut keep = |stage: u8, why: String| {
+        if difference.as_ref().is_none_or(|(best, _)| stage >= *best) {
+            difference = Some((stage, why));
+        }
+    };
     let mut mapping_failure = None;
+    let work = Budget::new(MAX_CANDIDATES, "profile region inference");
     for candidate in &features {
-        if started.elapsed() >= MEASURE_BUDGET {
-            return Some(Err(format!(
-                "its profile region could not be inferred: measuring {measured} of {total} \
-                 candidate regions took the {} s allowed",
-                MEASURE_BUDGET.as_secs()
-            )));
+        if let Err(why) = work.charge() {
+            return Some(Err(why));
         }
         let Some(trial) = Trial::map(candidate, None, ctx, history, params, &mut mapping_failure)
         else {
             continue;
         };
-        let remaining = MEASURE_BUDGET.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Some(Err(deadline_reason()));
-        }
+        let remaining = MEASURE_BUDGET;
         measured += 1;
         let fit = check.fit_bounded(&trial.prefix, stored.as_deref(), final_state, remaining);
-        if started.elapsed() >= MEASURE_BUDGET {
-            return Some(Err(deadline_reason()));
-        }
         match fit {
             Fit::Matches(measure) if measure.deviation.is_none_or(|d| d.within()) => {
                 found.push((trial, measure));
             }
-            Fit::Matches(_) | Fit::Differs => {}
+            Fit::Differs(why) => keep(crate::verify::mismatch_stage(&why), why),
+            Fit::Matches(measure) => {
+                if let Some(deviation) = measure.deviation {
+                    let faces = match deviation.faces {
+                        Some((got, want)) => format!("; face count is {got}, the source’s {want}"),
+                        None => String::new(),
+                    };
+                    let why = format!(
+                        "the candidate surface differs by {:.6} mm over a {:.6} mm body{faces}",
+                        deviation.max, deviation.size
+                    );
+                    keep(crate::verify::SURFACE_STAGE, why);
+                }
+            }
             // Nothing measured at all (planning, or no SolidCraft): the earlier refusal stands.
+            Fit::Exhausted(why) => return Some(Err(why)),
             Fit::Unknown if measured == 1 => return None,
             Fit::Unknown => unknown = true,
         }
-    }
-    if started.elapsed() >= MEASURE_BUDGET {
-        return Some(Err(deadline_reason()));
     }
     if unknown {
         return Some(Err(
@@ -404,10 +571,14 @@ fn measured(
         return Some(Err(if measured == 0 {
             mapping_failure.unwrap_or_else(|| UNCONFIRMED.to_owned())
         } else {
-            format!(
+            let reason = format!(
                 "its profile region could not be inferred: none of {measured} candidate regions \
                  matches the source"
-            )
+            );
+            match difference {
+                Some((_, why)) => format!("{reason}; closest candidate: {why}"),
+                None => reason,
+            }
         }));
     };
     let against = match measure.against {
@@ -415,7 +586,7 @@ fn measured(
         InferredAgainst::StoredBodies => "the bodies the source stores after it",
     };
     let mapped = trial.admit(ctx, history, report, measure, measured, matches);
-    ctx.measured = true;
+    ctx.measured = Some("profile region");
     report.push_coded(
         Severity::Degraded,
         describe(feature),
@@ -428,26 +599,16 @@ fn measured(
     Some(Ok(mapped))
 }
 
-fn deadline_reason() -> String {
-    "its profile region could not be inferred: region discovery and candidate measurements exhausted the feature's time allowance".to_owned()
-}
-
-/// Start discovery on the same clock as mapping and measurements; discard late answers even
-/// when a host does not respect its supplied timeout. Kept separate to exercise short budgets.
+/// Discovery costs one proof step; host speed cannot discard a completed answer.
 fn discover<T>(
-    started: Instant,
-    budget: Duration,
+    work: &Budget,
+    timeout: Duration,
     inspect: impl FnOnce(Duration) -> Option<Result<T, String>>,
 ) -> Option<Result<T, String>> {
-    let remaining = budget.saturating_sub(started.elapsed());
-    if remaining.is_zero() {
-        return Some(Err(deadline_reason()));
+    if let Err(why) = work.charge() {
+        return Some(Err(why));
     }
-    let result = inspect(remaining);
-    if started.elapsed() >= budget {
-        return Some(Err(deadline_reason()));
-    }
-    result
+    inspect(timeout)
 }
 
 /// The regions an unresolved native pick can name, as features selecting them: every choice of
@@ -461,7 +622,6 @@ fn regions(
     history: &History,
     params: &[Value],
     check: &mut Check<'_>,
-    started: Instant,
 ) -> Option<Result<Vec<Value>, String>> {
     let refs = unresolved(feature, ctx)?;
     let [(path, selection)] = refs.as_slice() else {
@@ -477,7 +637,7 @@ fn regions(
     let Some(loops) = super::crossing::loop_regions(row, &entities) else {
         // Other curves divide the source loops. SolidCraft reports centroids, which may
         // select a different region (an annulus and its inner disc share one), so refuse.
-        return solidcraft_regions(sketch, ctx, history, params, check, started);
+        return solidcraft_regions(sketch, ctx, history, params, check);
     };
     let count = loops.len();
     if count <= picks {
@@ -550,7 +710,6 @@ fn solidcraft_regions(
     history: &History,
     params: &[Value],
     check: &mut Check<'_>,
-    started: Instant,
 ) -> Option<Result<Vec<Value>, String>> {
     let id = ctx.sketches.get(sketch)?.feature;
     let mut prefix = history.clone();
@@ -564,10 +723,7 @@ fn solidcraft_regions(
         .iter()
         .map(super::sheet::SheetRule::value)
         .collect();
-    let remaining = MEASURE_BUDGET.saturating_sub(started.elapsed());
-    if remaining.is_zero() {
-        return Some(Err(deadline_reason()));
-    }
+    let remaining = MEASURE_BUDGET;
     let count = check.regions(&prefix, id, remaining)?;
     Some(Err(format!(
         "its profile region could not be inferred: the sketch has {count} regions without \
@@ -660,7 +816,24 @@ fn body_scope(feature: &Value, ctx: &Context) -> Option<Vec<String>> {
         return None;
     }
     let selection = json!({"kind": "bodies", "value": outputs});
-    super::modify::body_names(&selection, ctx).ok()
+    super::modify::body_names(feature, &selection, ctx).ok()
+}
+
+/// The one body a join extrude's output names, when the source stores as many bodies right
+/// after it as right before it, so the join consumed none. `None` when either state is not
+/// stored, or the join has several outputs.
+fn unchanged_join_targets(
+    feature: &Value,
+    ctx: &Context,
+    history: &History,
+) -> Option<Vec<String>> {
+    if super::operation(feature).get("op").and_then(Value::as_str) != Some("join") {
+        return None;
+    }
+    let targets = body_scope(feature, ctx).filter(|targets| targets.len() == 1)?;
+    let after = stored_body_centers(feature)?;
+    let before = history.stored_bodies_at_end()?;
+    (after.len() == before.len()).then_some(targets)
 }
 
 /// Try the selected neutral curve identities first, then the whole carrier sketch. Native
@@ -734,26 +907,23 @@ pub(super) fn edges(
     }
     let candidates = super::blend::candidates(pending, bodies, MAX_CANDIDATES)?;
     let total = candidates.len();
-    let started = Instant::now();
     let mut found = Vec::new();
     let mut unknown = false;
+    let work = Budget::new(MAX_CANDIDATES, "edge selection inference");
     for (index, selections) in candidates.into_iter().enumerate() {
-        if started.elapsed() >= MEASURE_BUDGET {
-            return Some(Err(format!(
-                "its edges could not be inferred: measuring {index} of {total} candidate edge \
-                 selections took the {} s allowed",
-                MEASURE_BUDGET.as_secs()
-            )));
+        if let Err(why) = work.charge() {
+            return Some(Err(why));
         }
         let mut trial = history.clone();
         if super::split_blend(&mut trial, at, source, selections.clone()).is_err() {
             continue;
         }
-        match measure(&trial, MEASURE_BUDGET.saturating_sub(started.elapsed())) {
+        match measure(&trial, MEASURE_BUDGET) {
             Fit::Matches(measure) if measure.deviation.is_none_or(|d| d.within()) => {
                 found.push((selections, measure));
             }
-            Fit::Matches(_) | Fit::Differs => {}
+            Fit::Matches(_) | Fit::Differs(_) => {}
+            Fit::Exhausted(why) => return Some(Err(why)),
             Fit::Unknown if index == 0 => return None,
             Fit::Unknown => unknown = true,
         }
@@ -800,33 +970,208 @@ pub(super) fn edges(
 
 #[cfg(test)]
 mod tests {
-    use super::{choices, discover, MAX_CANDIDATES};
-    use std::time::{Duration, Instant};
+    use super::{choices, choose_extent_candidate, discover, Fit, Measure, MAX_CANDIDATES};
+    use crate::work::Budget;
+    use std::time::Duration;
 
-    #[test]
-    fn delayed_region_discovery_cannot_renew_the_feature_budget_or_admit_a_late_result() {
-        let budget = Duration::from_millis(10);
-        let started = Instant::now();
-        let result = discover(started, budget, |remaining| {
-            assert!(remaining <= budget && !remaining.is_zero());
-            std::thread::sleep(Duration::from_millis(20));
-            Some(Ok(vec!["candidate"]))
-        });
-        assert!(result.unwrap().unwrap_err().contains("time allowance"));
-        // A new discovery on the same feature cannot start after the allowance is spent.
-        let result = discover::<()>(started, budget, |_| panic!("expired discovery started"));
-        assert!(result.unwrap().is_err());
+    fn extent_match() -> Fit {
+        Fit::Matches(Measure {
+            against: dutchman_core::InferredAgainst::OriginalShape,
+            deviation: Some(crate::verify::Deviation {
+                max: 0.0,
+                size: 1.0,
+                faces: Some((6, 6)),
+            }),
+        })
     }
 
     #[test]
-    fn region_discovery_receives_only_the_remaining_feature_budget() {
-        let budget = Duration::from_millis(100);
-        let started = Instant::now() - Duration::from_millis(25);
-        let result = discover(started, budget, |remaining| {
-            assert!(remaining <= Duration::from_millis(75));
-            Some(Ok(()))
+    fn extent_inference_requires_a_unique_completely_measured_candidate() {
+        let fits = [
+            Fit::Differs("source differs".to_owned()),
+            extent_match(),
+            Fit::Differs("source differs".to_owned()),
+        ];
+        let mut measured = 0;
+        let result =
+            choose_extent_candidate(fits.len(), Duration::from_secs(1), |index, budget| {
+                assert!(!budget.is_zero() && budget <= Duration::from_secs(1));
+                measured += 1;
+                fits.get(index).cloned()
+            });
+        assert_eq!(result, Some(Ok(1)));
+        assert_eq!(measured, fits.len());
+        for last in [extent_match(), Fit::Unknown] {
+            let fits = [
+                Fit::Differs("source differs".to_owned()),
+                extent_match(),
+                last,
+            ];
+            let result = choose_extent_candidate(fits.len(), Duration::from_secs(1), |index, _| {
+                fits.get(index).cloned()
+            });
+            assert!(result.unwrap().is_err());
+        }
+    }
+
+    #[test]
+    fn extent_work_exhaustion_is_repeatable_with_slow_candidates() {
+        for delay in [Duration::ZERO, Duration::from_millis(2)] {
+            for _ in 0..4 {
+                let result = crate::work::with_limit("circular starting face inference", 1, || {
+                    choose_extent_candidate(3, Duration::from_secs(1), |index, _| {
+                        std::thread::sleep(delay);
+                        Some(if index == 0 {
+                            Fit::Differs("source differs".to_owned())
+                        } else {
+                            extent_match()
+                        })
+                    })
+                });
+                assert_eq!(result, Some(Err("circular starting face inference exhausted its work budget of 1 proof steps".to_owned())));
+            }
+        }
+    }
+
+    struct RegionHost(Duration);
+    impl super::Host for RegionHost {
+        fn fit(
+            &mut self,
+            _: &super::History,
+            _: Option<&[crate::verify::StoredBody]>,
+            _: bool,
+            _: bool,
+        ) -> Fit {
+            std::thread::sleep(self.0);
+            Fit::Differs("synthetic whole-sketch mismatch".to_owned())
+        }
+        fn fit_bounded(
+            &mut self,
+            _: &super::History,
+            _: Option<&[crate::verify::StoredBody]>,
+            _: bool,
+            _: Duration,
+        ) -> Fit {
+            std::thread::sleep(self.0);
+            Fit::Matches(Measure {
+                against: dutchman_core::InferredAgainst::OriginalShape,
+                deviation: None,
+            })
+        }
+    }
+
+    #[test]
+    fn region_candidate_work_exhaustion_is_independent_of_host_speed() {
+        let mut model = crate::historical_profiles::tests::model();
+        let mut wire = dutchman_core::ir_wire::to_value(&model.ir).unwrap();
+        let sketch = wire["model"]["sketches"][0]["id"].clone();
+        wire["model"]["features"][2]["definition"]["value"]["value"]["profile"]["value"] = serde_json::json!({"kind":"sketch_selection", "value":{"sketch":sketch,"selections":["synthetic opaque region"]}});
+        model.ir = dutchman_core::ir_wire::from_value(wire).unwrap();
+        for delay in [Duration::ZERO, Duration::from_millis(2)] {
+            for _ in 0..4 {
+                let mapping = crate::work::with_limit("profile region inference", 0, || {
+                    crate::history::map_with_profile_check(
+                        &model,
+                        &mut dutchman_core::Report::default(),
+                        crate::SolidCraftVersion::default(),
+                        true,
+                        &mut RegionHost(delay),
+                        None,
+                    )
+                });
+                let reasons: Vec<_> = mapping
+                    .features
+                    .iter()
+                    .filter_map(|f| f.reason.as_deref())
+                    .collect();
+                assert!(
+                    reasons.iter().any(|why| why.contains(
+                        "profile region inference exhausted its work budget of 0 proof steps"
+                    )),
+                    "{reasons:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extent_inference_preserves_a_confirmed_reference_independent_of_speed() {
+        let result = choose_extent_candidate(2, Duration::from_secs(1), |index, _| {
+            assert_eq!(index, 0);
+            Some(extent_match())
         });
-        assert_eq!(result, Some(Ok(())));
+        assert_eq!(result, Some(Ok(0)));
+        let result = choose_extent_candidate(9, Duration::from_secs(1), |index, _| {
+            assert_eq!(index, 0);
+            Some(extent_match())
+        });
+        assert_eq!(result, Some(Ok(0)));
+        let result = choose_extent_candidate(9, Duration::from_secs(1), |index, _| {
+            assert_eq!(index, 0);
+            Some(Fit::Differs("source differs".to_owned()))
+        });
+        assert!(result.unwrap().unwrap_err().contains("eight input planes"));
+        assert_eq!(
+            choose_extent_candidate(2, Duration::from_secs(1), |_, _| Some(Fit::Unknown)),
+            None
+        );
+        let result = choose_extent_candidate(1, Duration::from_millis(1), |_, _| {
+            std::thread::sleep(Duration::from_millis(2));
+            Some(extent_match())
+        });
+        assert_eq!(result, Some(Ok(0)));
+    }
+
+    #[test]
+    fn extent_inference_refuses_incomplete_surface_evidence() {
+        for deviation in [
+            None,
+            Some(crate::verify::Deviation {
+                max: 0.0,
+                size: 1.0,
+                faces: None,
+            }),
+            Some(crate::verify::Deviation {
+                max: 0.0,
+                size: 1.0,
+                faces: Some((0, 6)),
+            }),
+            Some(crate::verify::Deviation {
+                max: 1.0,
+                size: 1.0,
+                faces: Some((6, 6)),
+            }),
+        ] {
+            let fits = [
+                Fit::Differs("source differs".to_owned()),
+                Fit::Matches(Measure {
+                    against: dutchman_core::InferredAgainst::OriginalShape,
+                    deviation,
+                }),
+            ];
+            let result = choose_extent_candidate(fits.len(), Duration::from_secs(1), |index, _| {
+                fits.get(index).cloned()
+            });
+            assert!(result.unwrap().is_err());
+        }
+    }
+
+    #[test]
+    fn discovery_work_refusal_and_slow_answers_are_repeatable() {
+        for delay in [Duration::ZERO, Duration::from_millis(2)] {
+            for _ in 0..4 {
+                let work = Budget::new(1, "profile region discovery");
+                let result = discover(&work, Duration::from_millis(1), |_| {
+                    std::thread::sleep(delay);
+                    Some(Ok(vec!["candidate"]))
+                });
+                assert_eq!(result, Some(Ok(vec!["candidate"])));
+                let result = discover::<()>(&work, Duration::from_secs(1), |_| {
+                    panic!("exhausted discovery started")
+                });
+                assert_eq!(result, Some(Err(work.reason())));
+            }
+        }
     }
 
     #[test]

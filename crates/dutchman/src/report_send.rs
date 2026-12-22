@@ -7,8 +7,79 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-/// Fixed category for a file that converted but whose result the user reports as wrong.
+/// Fallback category when a converted result has no recorded stop.
 pub const CONVERTED_PROBLEM_SIGNATURE: &str = "converted-with-problem";
+
+/// Group a converted result by its first recorded stop, using only diagnostic fields.
+/// Never inspect subjects, names, reasons, paths, ordinals or identifiers.
+pub fn converted_problem_signature(report: &Value) -> String {
+    fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+        value.get(key).and_then(Value::as_str)
+    }
+    let loss = report
+        .get("losses")
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| text(row, "level") == Some("Dropped") && text(row, "code").is_some())
+        });
+    let feature = report
+        .pointer("/history/features")
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| text(row, "status") == Some("blocked"))
+        });
+    let error = report.get("error").filter(|value| value.is_object());
+    let stop = loss.or(feature).or(error);
+    let Some(stop) = stop else {
+        return CONVERTED_PROBLEM_SIGNATURE.into();
+    };
+    let stage = error
+        .and_then(|e| text(e, "stage"))
+        .or_else(|| text(stop, "stage"))
+        .unwrap_or(if feature.is_some() { "map" } else { "unknown" });
+    let stage = match stage {
+        "input" | "decode" | "project" | "map" | "write" | "solidcraft" => stage,
+        _ => "unknown",
+    };
+    let upstream = match text(stop, "upstream").or_else(|| text(stop, "source")) {
+        Some("cadmpeg") => "cadmpeg",
+        Some("solidcraft") => "solidcraft",
+        _ => "dutchman",
+    };
+    let code = loss
+        .and_then(|row| text(row, "code"))
+        .or_else(|| feature.and_then(|row| text(row, "kind")))
+        .or_else(|| error.and_then(|row| text(row, "code")));
+    let Some(code) = code.and_then(signature_token) else {
+        return CONVERTED_PROBLEM_SIGNATURE.into();
+    };
+    format!("{CONVERTED_PROBLEM_SIGNATURE}: {stage}/{upstream}/{code}")
+}
+
+// Diagnostic codes/kinds are machine vocabulary, not free text. Reject rather than
+// truncate unsafe tokens: truncation can turn a path or a named feature into a category.
+fn signature_token(token: &str) -> Option<&str> {
+    let vocabulary = token.strip_prefix("f3d/").unwrap_or(token);
+    (!vocabulary.is_empty()
+        && token.len() <= 80
+        && vocabulary
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b"._-/".contains(&b))
+        && vocabulary
+            .split('/')
+            .all(|part| !part.is_empty() && !part.contains(".."))
+        && ![".sldprt", ".sldasm", ".step", ".sc"]
+            .iter()
+            .any(|ext| token.ends_with(ext)))
+    .then_some(token)
+}
+
+/// Whether the consent card describes a converted result.
+pub fn is_converted_problem_signature(signature: &str) -> bool {
+    signature == CONVERTED_PROBLEM_SIGNATURE || signature.starts_with("converted-with-problem: ")
+}
 
 pub const SCHEMA: &str = crate::json::REPORT_SEND;
 /// The service limits the complete multipart body, including metadata and framing.
@@ -20,7 +91,7 @@ const SIZE_BOUNDARY: &str = "000000000000000000000000000000000000000000000000000
 pub const SIZE_NOTICE: &str = "The bundle plus reserved metadata and upload overhead exceeds the 25 MiB send limit. Use the private-send card or send an anonymous summary.";
 const MAX_REPORT: usize = 16 * 1024;
 
-/// Only a replay-verified, minimal repro provider should implement this seam.
+/// A replay-verified minimal repro or an explicitly selected offline Onshape bundle.
 /// Names must describe roles, never source names. Bytes can contain private geometry.
 pub trait BundleSource {
     fn parts(&self) -> Result<Vec<BundlePart>, String>;
@@ -113,9 +184,11 @@ impl Prepared {
         {
             return Err("Report metadata is not supported; prepare the report again.".into());
         }
-        std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(folder).map_err(|e| {
+            format!("Cannot create the report folder; choose a folder you can write to: {e}")
+        })?;
         let mut secret = [0u8; 32];
-        getrandom::fill(&mut secret).map_err(|e| e.to_string())?;
+        getrandom::fill(&mut secret).map_err(|_| NO_RANDOM)?;
         let mut prepared = Self {
             report_id: id.into(),
             source_format: format.into(),
@@ -139,21 +212,21 @@ impl Prepared {
             {
                 return Err("The bundle is too large; send it with the private-send card.".into());
             }
-            // A single payload is a directly replayable gzip CADIR document. Keep role
-            // boundaries explicit in a container when a provider needs multiple payloads.
+            // A single payload is a gzip CADIR document or an offline Onshape archive.
+            // Keep role boundaries explicit when a provider needs multiple payloads.
             let mut gzip =
                 flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
             if let [part] = parts.as_slice() {
-                gzip.write_all(&part.bytes).map_err(|e| e.to_string())?;
+                gzip.write_all(&part.bytes).map_err(|_| NOT_PREPARED)?;
             } else {
                 let content: Vec<Value> = parts
                     .iter()
                     .map(|p| json!({"role": p.role, "bytes_base64url": base64url(&p.bytes)}))
                     .collect();
                 serde_json::to_writer(&mut gzip, &json!({"schema": 1, "parts": content}))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|_| NOT_PREPARED)?;
             }
-            let bytes = gzip.finish().map_err(|e| e.to_string())?;
+            let bytes = gzip.finish().map_err(|_| NOT_PREPARED)?;
             prepared.parts = parts
                 .iter()
                 .map(|p| PartSize {
@@ -168,14 +241,17 @@ impl Prepared {
         }
         private_write(
             &folder.join("prepared.json"),
-            &serde_json::to_vec(&prepared).map_err(|e| e.to_string())?,
+            &serde_json::to_vec(&prepared).map_err(|_| NOT_PREPARED)?,
         )?;
         Ok(prepared)
     }
 
     pub fn load(folder: &Path) -> Result<Self, String> {
         let bytes = bounded_read(&folder.join("prepared.json"), 1024 * 1024)?;
-        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+        serde_json::from_slice(&bytes).map_err(|_| {
+            "The prepared report cannot be used. Prepare the report again in a fresh folder."
+                .to_owned()
+        })
     }
 
     /// Safe for MCP: sizes and roles only, never geometry or the claim secret.
@@ -235,6 +311,9 @@ impl Prepared {
     }
 }
 
+const NOT_PREPARED: &str = "Cannot prepare the report. Prepare it again in a fresh folder.";
+const NO_RANDOM: &str = "Cannot get random bytes from the system. Try again.";
+
 /// One framing definition serves size previews and the actual request body.
 fn multipart_framing(boundary: &str) -> (String, String, String) {
     (format!("--{boundary}\r\nContent-Disposition: form-data; name=\"report\"\r\nContent-Type: application/json\r\n\r\n"),
@@ -277,7 +356,7 @@ pub(crate) fn bounded_read(path: &Path, cap: usize) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|f| f.take(cap as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("Cannot read the local report. Prepare the report again: {e}"))?;
     if bytes.len() > cap {
         return Err("The local report exceeds its size limit.".into());
     }
@@ -325,12 +404,12 @@ pub fn submit(
         None
     };
     let report = prepared.metadata(choice, public_test);
-    let metadata = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
+    let metadata = serde_json::to_vec(&report).map_err(|_| NOT_PREPARED)?;
     if metadata.len() > MAX_REPORT {
         return Err("Report metadata exceeds 16 KiB.".into());
     }
     let mut random = [0; 16];
-    getrandom::fill(&mut random).map_err(|e| e.to_string())?;
+    getrandom::fill(&mut random).map_err(|_| NO_RANDOM)?;
     let boundary = hash(&random);
     let (header, separator, tail) = multipart_framing(&boundary);
     let mut body = header.into_bytes();
@@ -357,7 +436,10 @@ pub fn submit(
     }
     let mut rate_limited = false;
     if let Some(endpoint) = endpoint {
-        let url = url::Url::parse(endpoint).map_err(|e| e.to_string())?;
+        let url = url::Url::parse(endpoint).map_err(|_| {
+            "The report service address cannot be used. Your report is kept locally; use the \
+             private-send card."
+        })?;
         if cfg!(debug_assertions)
             && !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
         {
@@ -374,6 +456,7 @@ pub fn submit(
             .redirects(0)
             .build();
         for attempt in 0..2 {
+            dutchman_core::activity::request(endpoint, "send a report you chose to send");
             match agent
                 .post(endpoint)
                 .set(

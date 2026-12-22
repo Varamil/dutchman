@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Dutchman Sync
+GenericName=Keeps converted designs up to date
+Comment=Keep converted designs up to date when the CAD file changes
+Exec=dutchman-sync
+Icon=dutchman-sync
+Terminal=false
+Categories=Graphics;Engineering;
+StartupWMClass=dutchman-sync
