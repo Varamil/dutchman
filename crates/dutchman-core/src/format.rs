@@ -18,6 +18,8 @@ pub enum Format {
     EdrawingsPart,
     EdrawingsAssembly,
     AlibrePart,
+    /// An Alibre Design assembly (.AD_ASM); the codec composes it and its component files.
+    AlibreAssembly,
     Rhino,
     Acis,
     Step,
@@ -51,7 +53,7 @@ pub enum Format {
 
 impl Format {
     /// Every recognized format.
-    pub const ALL: [Format; 31] = [
+    pub const ALL: [Format; 32] = [
         Self::FusionArchive,
         Self::FusionMultiDocument,
         Self::InventorPart,
@@ -66,6 +68,7 @@ impl Format {
         Self::EdrawingsPart,
         Self::EdrawingsAssembly,
         Self::AlibrePart,
+        Self::AlibreAssembly,
         Self::Rhino,
         Self::Acis,
         Self::Step,
@@ -139,6 +142,12 @@ impl Format {
                 "alibre_part",
                 "AD_PRT",
                 "Alibre Design part (.AD_PRT, .AD_SMP)",
+                "Alibre Design",
+            ),
+            Self::AlibreAssembly => (
+                "alibre_assembly",
+                "AD_ASM",
+                "Alibre Design assembly (.AD_ASM)",
                 "Alibre Design",
             ),
             Self::Rhino => ("rhino", "3dm", "Rhino (.3dm)", "Rhino"),
@@ -236,6 +245,7 @@ impl Format {
             Self::EdrawingsPart => &["eprt"],
             Self::EdrawingsAssembly => &["easm"],
             Self::AlibrePart => &["AD_PRT", "AD_SMP"],
+            Self::AlibreAssembly => &["AD_ASM"],
             Self::Rhino => &["3dm"],
             Self::Acis => &["sat", "sab", "smt", "smb"],
             Self::Step => &["step", "stp"],
@@ -285,11 +295,11 @@ impl Format {
             Self::NxPart => Some("nx"),
             Self::CreoView => Some("pvz"),
             Self::EdrawingsPart | Self::EdrawingsAssembly => Some("edrawings"),
-            Self::AlibrePart => Some("alibre"),
+            Self::AlibrePart | Self::AlibreAssembly => Some("alibre"),
             Self::Rhino => Some("rhino"),
             Self::Acis => Some("sat"),
             Self::Step => Some("step"),
-            Self::OnshapeBundle => Some("onshape-bundle"),
+            Self::OnshapeBundle => Some("onshape"),
             Self::Iges => Some("iges"),
         }
     }
