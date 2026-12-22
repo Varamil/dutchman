@@ -29,6 +29,8 @@ words!(SourceFormat {
     NxPart => "nx_part",
     CreoView => "creo_view",
     AlibrePart => "alibre_part",
+    EdrawingsPart => "edrawings_part",
+    EdrawingsAssembly => "edrawings_assembly",
     Rhino => "rhino",
     Acis => "acis",
     Step => "step",
