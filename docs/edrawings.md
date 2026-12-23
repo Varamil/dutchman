@@ -10,7 +10,7 @@ of what that codec gives, and what the files cannot give at all.
 
 Two kinds of file convert: files that SolidWorks wrote directly, and files that the eDrawings
 viewer saved again. Both give the same result. The codec reads the model
-stream versions 18.00, 19.00 and 19.10.
+stream versions 18.00, 19.00, and 19.10.
 
 State as of the cadmpeg commit Dutchman pins (see `Cargo.toml`).
 
@@ -27,14 +27,14 @@ exact geometry exists in the file for Dutchman or cadmpeg to recover.
 | A mesh that closes into a watertight shell. | A solid body. |
 | A mesh that does not close. | A sheet body, with a loss note saying so. |
 | Curved surfaces (cylinders, spheres, fillets). | Many small flat faces. The shape is close, but faces are not exact curved surfaces, so SolidCraft cannot select a cylinder as one face or edit its radius. |
-| A mesh with small gaps or cracks, or with a point that sits on the edge of a neighbouring patch. | Closed before the body is built, so the body can still be a solid. |
-| Colours, per body. | Carried as a plain body colour in the STEP. No appearance is written: no name, material or opacity. |
-| Several colours on one body. | Reduced to the body colour. The report counts the faces affected. |
+| A mesh with small gaps or cracks, or with a point that sits on the edge of a neighboring patch. | Closed before the body is built, so the body can still be a solid. |
+| Colors, per body. | Carried as a plain body color in the STEP. No appearance is written: no name, material, or opacity. |
+| Several colors on one body. | Reduced to the body color. The report counts the faces affected. |
 | Feature history, sketches, parameters. | None exist in the file. The part converts without history. |
 
 ## Assemblies (`.easm`)
 An `.easm` is self-contained: every part is inside the one file. Dutchman does not look for
-part files beside it, unlike Inventor and SolidWorks assemblies. The file is converted like a
+part files beside it. The file is converted like a
 single-file design, and the components it places are built from that one decode.
 
 | What the codec gives | What Dutchman does |
@@ -60,13 +60,13 @@ single-file design, and the components it places are built from that one decode.
    carried over yet.
 5. **Pieces dropped.** Very thin triangles that collapse when the mesh is closed are
    dropped. So are pieces with no volume, cavities too thin to tell inside from outside,
-   and tiny loose slivers. Faces with no area are removed and their neighbours joined.
+   and tiny loose slivers. Faces with no area are removed and their neighbors joined.
    The report counts them as a loss. Pieces that were inside out are turned the right way
    round, and the report says so. Closed cavities inside a body are kept.
-6. **Colours only, no appearances.** Each body keeps one plain colour. No appearance entry
-   (name, material, opacity) is written. A colour set on a part or in a display state, rather
-   than on the body, is dropped; the body keeps its own colour. The report counts these.
-7. **No history.** Features, sketches, dimensions and parameters are not in the file, so
+6. **Colors only, no appearances.** Each body keeps one plain color. No appearance entry
+   (name, material, opacity) is written. A color set on a part or in a display state, rather
+   than on the body, is dropped; the body keeps its own color. The report counts these.
+7. **No history.** Features, sketches, dimensions, and parameters are not in the file, so
    no feature history is written. See [Feature history](history.md) for what other formats
    can map.
 8. **Other content.** Only the model is converted; anything else the file holds for viewing,
