@@ -281,8 +281,7 @@ fn solidcraft_shows_every_face_of_each_cube() {
         "generated_unit_cube.f3d",
         "synthetic_cube.ipt",
         "solidworks_cube.sldprt",
-        // Enable with the eDrawings codec after its tests pass.
-        // "synthetic_cube.eprt",
+        "synthetic_cube.eprt",
     ] {
         let report = convert(
             &fixture(file),

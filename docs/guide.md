@@ -385,6 +385,7 @@ Unavailable referenced configurations use the saved active
 configuration with a Degraded loss. See [SolidWorks assemblies](sldprt.md#assemblies-sldasm).
 If no referenced part can be read, the stop message names up to three distinct part files to find.
 
+eDrawings support is new and experimental: compare the result with the original.
 eDrawings parts (`.eprt`) and assemblies (`.easm`) convert as flat-faceted solids, with
 no feature history. An `.easm` holds all its parts, so it needs no other files. See
 [eDrawings](edrawings.md).

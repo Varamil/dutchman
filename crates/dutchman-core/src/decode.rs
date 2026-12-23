@@ -539,7 +539,7 @@ fn edrawings_note(format: Format, report: &mut Report) {
         Stage::Decode,
         Severity::Degraded,
         "feature history",
-        "eDrawings files hold shapes without history: flat-faceted solids are written, with no exact curved surfaces, features, sketches, or parameters",
+        "eDrawings support is new; compare the result with the original. eDrawings files hold shapes without history: flat-faceted solids are written, with no exact curved surfaces, features, sketches, or parameters",
     );
 }
 
