@@ -140,7 +140,7 @@ fn decodes_an_edrawings_cube() {
     assert_eq!(model.ir.geometry.bodies.len(), 1);
     assert_eq!(model.ir.geometry.faces.len(), 6);
     assert!(
-        model.ir.model.features.is_empty(),
+        model.ir.design.features.is_empty(),
         "eDrawings files carry no history"
     );
     assert!(
