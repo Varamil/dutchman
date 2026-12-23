@@ -187,7 +187,7 @@ fn decodes_a_solidworks_written_edrawings_assembly() {
     .unwrap();
 
     assert_eq!(model.name, "synthetic_sw_assembly");
-    assert_eq!(model.ir.geometry.bodies.len(), 3);
+    assert_eq!(model.ir.geometry.bodies.len(), 5);
     let assembly = model.assembly.as_ref().unwrap();
     assert!(!assembly.placements.is_empty());
     assert!(assembly.left_out.is_empty(), "{:?}", assembly.left_out);
